@@ -12,6 +12,11 @@
         "full_name": "Example User"
       },
       "address": { "city": "Example City" },
+      "exit_interview": {
+        "id": 12,
+        "user": { "email": "example-user@example.test" },
+        "reviewer": { "email": "reviewer@example.test" }
+      },
       "assessment_files": [{ "url": "https://example.test/attachment" }],
       "unknown_vendor_field": { "enabled": true, "values": [1, null, "extra"] },
       "attempt": 1,
@@ -44,7 +49,14 @@
         "final_score": 0.6,
         "summary": {
           "user": "example-user@example.test",
+          "finalizer": "example-user@example.test",
           "ability_screen_name": "Example Exam"
+        },
+        "notes": "Example reviewer note",
+        "finalizer_id": 90,
+        "finalizer": {
+          "uuid": "99999999-9999-4999-8999-999999999999",
+          "email": "example-user@example.test"
         },
         "user_id": 90,
         "user": {
@@ -63,6 +75,7 @@
           "corrected_points_awarded": "3.0",
           "status": false,
           "candidate_notes": "Example note",
+          "candidate_feedback": "Example feedback",
           "meta": { "commands": [{ "command": "example-meta-check" }] },
           "commands": [
             {

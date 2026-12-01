@@ -6,7 +6,7 @@ Each assessment attempt is emitted on the `results` stream with:
 - `id`: numeric TrueAbility assessment ID (primary key)
 - `payload`: raw assessment result object, including nested `scenario_tasks`, `commands`, `user_transcript`, and `assessment_files`
 
-Before emitting a record, `components.py` removes direct candidate PII (`user_id`, `user_email`, `user_first_name`, `user_full_name`, `user_last_name`, `address`, and `user_transcript.summary.user`) and retains only `uuid` on `user` objects.
+Before emitting a record, `components.py` redacts candidate and reviewer PII as well as free-text notes (`user_id`, `user_email`, `user_first_name`, `user_full_name`, `user_last_name`, `address`, `exit_interview`, `user_transcript.finalizer`, `user_transcript.finalizer_id`, `user_transcript.notes`, `user_transcript.summary.{user,finalizer}`, and `scenario_tasks[].{candidate_notes,candidate_feedback}`) while retaining only `uuid` on `user` objects.
 
 ## Configuration
 
