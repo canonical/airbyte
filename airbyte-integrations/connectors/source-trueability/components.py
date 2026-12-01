@@ -85,7 +85,7 @@ def _validate_result_record(result: Any) -> dict[str, Any]:
 
 
 class TrueAbilityResultsExtractor(RecordExtractor):
-    """Extract results, validate page metadata, strip candidate PII, and wrap as {id, payload}."""
+    """Extract results, validate page metadata, and strip candidate PII."""
 
     def extract_records(self, response: requests.Response) -> Iterable[Mapping[str, Any]]:
         body = _parse_results_body(response)
@@ -97,4 +97,4 @@ class TrueAbilityResultsExtractor(RecordExtractor):
         for raw_result in results:
             result = _validate_result_record(raw_result)
             _redact_candidate_pii(result)
-            yield {"id": result["id"], "payload": result}
+            yield result
