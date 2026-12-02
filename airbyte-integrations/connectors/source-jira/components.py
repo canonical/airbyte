@@ -200,7 +200,7 @@ class JiraServiceAccountOAuthAuthenticator:
                 "client_secret": creds["client_secret"],
             }
         ).encode()
-        
+
         req = urllib.request.Request(
             _ATLASSIAN_TOKEN_ENDPOINT,
             data=data,
