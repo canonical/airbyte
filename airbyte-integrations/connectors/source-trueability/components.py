@@ -45,6 +45,12 @@ def _redact_candidate_pii(result: dict[str, Any]) -> None:
             if isinstance(task, dict):
                 for field in _TASK_FREE_TEXT_FIELDS:
                     task.pop(field, None)
+                meta = task.get("meta")
+                nested_meta = meta.get("meta") if isinstance(meta, dict) else None
+                popquiz = nested_meta.get("popquiz") if isinstance(nested_meta, dict) else None
+                if isinstance(popquiz, dict):
+                    for field in _TASK_FREE_TEXT_FIELDS:
+                        popquiz.pop(field, None)
 
 
 def _parse_results_body(response: requests.Response) -> dict[str, Any]:

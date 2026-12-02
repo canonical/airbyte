@@ -102,7 +102,15 @@
           "response": ["A", "C"],
           "correct_response_text": "Example correct choices",
           "response_text": "Example selected choices",
-          "meta": { "meta": { "popquiz": { "type": "multiple_choice" } } },
+          "meta": {
+            "meta": {
+              "popquiz": {
+                "type": "multiple_choice",
+                "candidate_notes": "Example popquiz note",
+                "candidate_feedback": "Example popquiz feedback"
+              }
+            }
+          },
           "commands": []
         }
       ],

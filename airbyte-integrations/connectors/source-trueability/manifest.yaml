@@ -299,16 +299,42 @@ streams:
                 time_spent:
                   type: ["null", "integer"]
                 response: {}
-                response_text:
-                  type: ["null", "string"]
+                response_text: {}
                 correct_response: {}
-                correct_response_text:
-                  type: ["null", "string"]
+                correct_response_text: {}
                 note:
                   type: ["null", "string"]
                 item_meta:
                   type: ["null", "object"]
                   additionalProperties: true
+                  properties:
+                    checks:
+                      type: ["null", "object"]
+                      additionalProperties: true
+                    note:
+                      type: ["null", "string"]
+                    performance_based_max_points:
+                      type: ["null", "number"]
+                    performance_based_points_awarded:
+                      type: ["null", "number"]
+                    vendor_id:
+                      type: ["null", "string"]
+                    commands:
+                      type: ["null", "array"]
+                      items:
+                        type: object
+                        additionalProperties: true
+                        properties:
+                          command:
+                            type: ["null", "string"]
+                          code:
+                            type: ["null", "integer"]
+                          status:
+                            type: ["null", "boolean"]
+                          stdout:
+                            type: ["null", "string"]
+                          stderr:
+                            type: ["null", "string"]
                 meta:
                   type: ["null", "object"]
                   additionalProperties: true

@@ -33,6 +33,7 @@ def test_read_requests_all_pages_and_preserves_complete_payloads(config, request
     assert result["corrected_points_awarded"] == "3.0"
     assert records[1].get("ability_screen_variant") is None
     assert records[1]["scenario_tasks"][0]["commands"] is None
+    assert records[1]["scenario_tasks"][0]["item_meta"]["commands"][0]["code"] == 0
 
     assert len(requests_mock.request_history) == 2
     for page, request in enumerate(requests_mock.request_history, start=1):
