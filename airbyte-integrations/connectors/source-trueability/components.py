@@ -9,28 +9,32 @@ import requests
 from airbyte_cdk.sources.declarative.extractors.record_extractor import RecordExtractor
 
 
-_CANDIDATE_IDENTITY_FIELDS = ("user_id", "user_email", "user_first_name", "user_full_name", "user_last_name")
-_TASK_FREE_TEXT_FIELDS = ("candidate_notes", "candidate_feedback")
+_CANDIDATE_IDENTITY_FIELDS = ("user_email", "user_first_name", "user_full_name", "user_last_name")
 
 
-def _retain_only_user_uuid(record: dict[str, Any]) -> None:
+def _retain_user_identifiers(record: dict[str, Any]) -> None:
     for field in _CANDIDATE_IDENTITY_FIELDS:
         record.pop(field, None)
 
     user = record.get("user")
     if user is not None:
-        uuid = user.get("uuid") if isinstance(user, dict) else None
-        record["user"] = {"uuid": uuid} if isinstance(uuid, str) else {}
+        retained: dict[str, Any] = {}
+        if isinstance(user, dict):
+            if type(user.get("id")) is int:
+                retained["id"] = user["id"]
+            if isinstance(user.get("uuid"), str):
+                retained["uuid"] = user["uuid"]
+        record["user"] = retained
 
 
 def _redact_candidate_pii(result: dict[str, Any]) -> None:
-    _retain_only_user_uuid(result)
+    _retain_user_identifiers(result)
     result.pop("address", None)
     result.pop("exit_interview", None)
 
     transcript = result.get("user_transcript")
     if isinstance(transcript, dict):
-        _retain_only_user_uuid(transcript)
+        _retain_user_identifiers(transcript)
         transcript.pop("finalizer", None)
         transcript.pop("finalizer_id", None)
         transcript.pop("notes", None)
@@ -38,19 +42,6 @@ def _redact_candidate_pii(result: dict[str, Any]) -> None:
         if isinstance(summary, dict):
             summary.pop("user", None)
             summary.pop("finalizer", None)
-
-    tasks = result.get("scenario_tasks")
-    if isinstance(tasks, list):
-        for task in tasks:
-            if isinstance(task, dict):
-                for field in _TASK_FREE_TEXT_FIELDS:
-                    task.pop(field, None)
-                meta = task.get("meta")
-                nested_meta = meta.get("meta") if isinstance(meta, dict) else None
-                popquiz = nested_meta.get("popquiz") if isinstance(nested_meta, dict) else None
-                if isinstance(popquiz, dict):
-                    for field in _TASK_FREE_TEXT_FIELDS:
-                        popquiz.pop(field, None)
 
 
 def _parse_results_body(response: requests.Response) -> dict[str, Any]:

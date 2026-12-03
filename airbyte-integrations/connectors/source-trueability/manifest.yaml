@@ -72,6 +72,8 @@ streams:
             type: integer
           uuid:
             type: ["null", "string"]
+          user_id:
+            type: ["null", "integer"]
           user_uuid:
             type: ["null", "string"]
           assessment_reservation_id:
@@ -102,6 +104,9 @@ streams:
             type: ["null", "string"]
             format: date-time
           in_progress_at:
+            type: ["null", "string"]
+            format: date-time
+          completed_at:
             type: ["null", "string"]
             format: date-time
           finalized_at:
@@ -140,6 +145,8 @@ streams:
             type: ["null", "object"]
             additionalProperties: true
             properties:
+              id:
+                type: ["null", "integer"]
               uuid:
                 type: ["null", "string"]
           ability_screen:
@@ -153,6 +160,8 @@ streams:
               name:
                 type: ["null", "string"]
               display_name:
+                type: ["null", "string"]
+              short_code:
                 type: ["null", "string"]
               external_description:
                 type: ["null", "string"]
@@ -231,6 +240,8 @@ streams:
                 format: date-time
               vendor_eligibility_id:
                 type: ["null", "string"]
+              user_id:
+                type: ["null", "integer"]
               summary:
                 type: ["null", "object"]
                 additionalProperties: true
@@ -241,6 +252,8 @@ streams:
                 type: ["null", "object"]
                 additionalProperties: true
                 properties:
+                  id:
+                    type: ["null", "integer"]
                   uuid:
                     type: ["null", "string"]
               ability_screen:
@@ -302,6 +315,10 @@ streams:
                 response_text: {}
                 correct_response: {}
                 correct_response_text: {}
+                candidate_notes:
+                  type: ["null", "string"]
+                candidate_feedback:
+                  type: ["null", "string"]
                 note:
                   type: ["null", "string"]
                 item_meta:

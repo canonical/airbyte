@@ -30,6 +30,9 @@ def test_read_requests_all_pages_and_preserves_complete_payloads(config, request
     assert lab["commands"][1]["stderr"] == "FAIL\n"
     assert lab["commands"][1]["status"] is False
     assert item["response"] == ["A", "C"]
+    assert result["user"] == {"id": 90, "uuid": "99999999-9999-4999-8999-999999999999"}
+    assert lab["candidate_notes"] == "Example note"
+    assert lab["candidate_feedback"] == "Example feedback"
     assert result["corrected_points_awarded"] == "3.0"
     assert records[1].get("ability_screen_variant") is None
     assert records[1]["scenario_tasks"][0]["commands"] is None

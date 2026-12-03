@@ -2,7 +2,7 @@
 
 Declarative Airbyte source connector for the [TrueAbility AbilityScreen API](https://app.trueability.com/api/v1/docs) (`GET /api/v1/results`).
 
-Emits assessment attempts on the `results` stream (primary key: `id`). Before emitting a record, `components.py` strips candidate/reviewer PII and free-text notes, retaining only `uuid` on `user` objects.
+Emits assessment attempts on the `results` stream (primary key: `id`). Before emitting a record, `components.py` strips direct candidate/reviewer PII, retaining only `id` and `uuid` on `user` objects.
 
 ## Configuration
 
