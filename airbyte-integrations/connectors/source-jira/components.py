@@ -1,5 +1,6 @@
 # Copyright (c) 2024 Airbyte, Inc., all rights reserved.
 
+import email.utils
 import json
 import re
 import threading
@@ -176,6 +177,9 @@ class JiraServiceAccountOAuthAuthenticator:
 
     AUTH_TYPE: ClassVar[str] = "Service Account (OAuth 2.0)"
     _EXPIRY_MARGIN_SECONDS: ClassVar[int] = 60
+    _TOKEN_MAX_ATTEMPTS: ClassVar[int] = 5
+    _TOKEN_RETRYABLE_STATUS_CODES: ClassVar[Tuple[int, ...]] = (429, 500, 502, 503, 504)
+    _TOKEN_MAX_RETRY_DELAY_SECONDS: ClassVar[float] = 60.0
 
     # Shared across instances because the manifest builds one authenticator per requester/stream.
     _token_cache: ClassVar[Dict[str, Tuple[str, float]]] = {}
@@ -190,6 +194,21 @@ class JiraServiceAccountOAuthAuthenticator:
             return
         if not creds.get("cloud_id"):
             self.config["credentials"]["cloud_id"] = _resolve_cloud_id_from_domain(self.config["domain"])
+
+    @classmethod
+    def _token_retry_delay(cls, attempt: int, retry_after: Optional[str]) -> float:
+        """Seconds to wait before the next token request: `Retry-After` if present, else exponential backoff."""
+        if retry_after:
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    delay = email.utils.parsedate_to_datetime(retry_after).timestamp() - time.time()
+                except (TypeError, ValueError):
+                    delay = None
+            if delay is not None:
+                return min(max(delay, 0.0), cls._TOKEN_MAX_RETRY_DELAY_SECONDS)
+        return min(float(2**attempt), cls._TOKEN_MAX_RETRY_DELAY_SECONDS)
 
     def _request_access_token(self) -> Tuple[str, float]:
         creds = self.config["credentials"]
@@ -207,17 +226,33 @@ class JiraServiceAccountOAuthAuthenticator:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
 
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                token_data = json.load(resp)
-        except urllib.error.HTTPError as error:
-            if error.code in (400, 401, 403):
-                raise AirbyteTracedException(
-                    message="Failed to obtain an access token for the Atlassian Service Account. Verify the client ID and client secret.",
-                    internal_message=f"Atlassian token endpoint returned HTTP {error.code}.",
-                    failure_type=FailureType.config_error,
-                ) from error
-            raise
+        for attempt in range(1, self._TOKEN_MAX_ATTEMPTS + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    token_data = json.load(resp)
+                break
+            except urllib.error.HTTPError as error:
+                if error.code in (400, 401, 403):
+                    raise AirbyteTracedException(
+                        message="Failed to obtain an access token for the Atlassian Service Account. Verify the client ID and client secret.",
+                        internal_message=f"Atlassian token endpoint returned HTTP {error.code}.",
+                        failure_type=FailureType.config_error,
+                    ) from error
+                if error.code not in self._TOKEN_RETRYABLE_STATUS_CODES or attempt == self._TOKEN_MAX_ATTEMPTS:
+                    raise AirbyteTracedException(
+                        message="Failed to obtain an access token for the Atlassian Service Account.",
+                        internal_message=f"Atlassian token endpoint returned HTTP {error.code} after {attempt} attempt(s).",
+                        failure_type=FailureType.transient_error,
+                    ) from error
+                time.sleep(self._token_retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None))
+            except (urllib.error.URLError, TimeoutError) as error:
+                if attempt == self._TOKEN_MAX_ATTEMPTS:
+                    raise AirbyteTracedException(
+                        message="Failed to reach the Atlassian token endpoint.",
+                        internal_message=f"Atlassian token endpoint unreachable after {attempt} attempt(s): {error}",
+                        failure_type=FailureType.transient_error,
+                    ) from error
+                time.sleep(self._token_retry_delay(attempt, None))
 
         expires_at = time.time() + token_data.get("expires_in", 3600) - self._EXPIRY_MARGIN_SECONDS
         return token_data["access_token"], expires_at

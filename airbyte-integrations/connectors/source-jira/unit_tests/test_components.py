@@ -141,10 +141,12 @@ def _sa_oauth_config():
 class _FakeAtlassian:
     """Fake `urllib.request.urlopen` serving Atlassian tenant_info and token endpoints."""
 
-    def __init__(self, tokens=("token-1", "token-2"), expires_in=3600, token_error=None):
+    def __init__(self, tokens=("token-1", "token-2"), expires_in=3600, token_error=None, transient_failures=()):
         self._tokens = list(tokens)
         self._expires_in = expires_in
         self._token_error = token_error
+        # Each entry is an exception, or a (status_code, headers) tuple raised as HTTPError, before a token is served.
+        self._transient_failures = list(transient_failures)
         self.token_requests = []
 
     def __call__(self, req, timeout=None):
@@ -154,6 +156,12 @@ class _FakeAtlassian:
             self.token_requests.append(urllib.parse.parse_qs(req.data.decode()))
             if self._token_error:
                 raise urllib.error.HTTPError(req.full_url, self._token_error, "error", {}, None)
+            if self._transient_failures:
+                failure = self._transient_failures.pop(0)
+                if isinstance(failure, Exception):
+                    raise failure
+                status_code, headers = failure
+                raise urllib.error.HTTPError(req.full_url, status_code, "error", headers, None)
             body = {"access_token": self._tokens.pop(0), "expires_in": self._expires_in, "token_type": "Bearer"}
             return BytesIO(json.dumps(body).encode())
         raise AssertionError(f"Unexpected request to {req.full_url}")
@@ -205,6 +213,33 @@ def test_service_account_oauth_invalid_credentials_is_config_error(sa_oauth_auth
         with pytest.raises(AirbyteTracedException) as exc_info:
             authenticator.get_auth_header()
     assert exc_info.value.failure_type == FailureType.config_error
+    assert len(fake.token_requests) == 1
+
+
+def test_service_account_oauth_retries_transient_token_errors(sa_oauth_authenticator_cls):
+    fake = _FakeAtlassian(
+        transient_failures=[(503, {"Retry-After": "7"}), (429, {}), urllib.error.URLError("connection reset")],
+    )
+    with patch("urllib.request.urlopen", side_effect=fake), patch("time.sleep") as sleep:
+        header = sa_oauth_authenticator_cls(config=_sa_oauth_config(), parameters={}).get_auth_header()
+
+    assert header == {"Authorization": "Bearer token-1"}
+    assert len(fake.token_requests) == 4
+    # Retry-After is honored; otherwise exponential backoff (2**attempt).
+    assert [c.args[0] for c in sleep.call_args_list] == [7.0, 4.0, 8.0]
+
+
+def test_service_account_oauth_gives_up_after_max_attempts(sa_oauth_authenticator_cls):
+    max_attempts = sa_oauth_authenticator_cls._TOKEN_MAX_ATTEMPTS
+    fake = _FakeAtlassian(transient_failures=[(502, {})] * max_attempts)
+    with patch("urllib.request.urlopen", side_effect=fake), patch("time.sleep") as sleep:
+        authenticator = sa_oauth_authenticator_cls(config=_sa_oauth_config(), parameters={})
+        with pytest.raises(AirbyteTracedException) as exc_info:
+            authenticator.get_auth_header()
+
+    assert exc_info.value.failure_type == FailureType.transient_error
+    assert len(fake.token_requests) == max_attempts
+    assert sleep.call_count == max_attempts - 1
 
 
 def test_service_account_oauth_skips_setup_for_other_auth_types(sa_oauth_authenticator_cls):
