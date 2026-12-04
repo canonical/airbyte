@@ -247,3 +247,15 @@ def test_service_account_oauth_skips_setup_for_other_auth_types(sa_oauth_authent
     with patch("urllib.request.urlopen", side_effect=AssertionError("no network expected")):
         sa_oauth_authenticator_cls(config=config, parameters={})
     assert "cloud_id" not in config["credentials"]
+
+
+def test_service_account_resolves_cloud_id_once_for_shared_config(components_module):
+    # The manifest builds one authenticator per stream, all sharing the same config.
+    fake = _FakeAtlassian()
+    config = {"domain": "airbyteio.atlassian.net", "credentials": {"auth_type": "Service Account", "service_account_token": "t"}}
+    with patch("urllib.request.urlopen", side_effect=fake) as urlopen:
+        for _ in range(3):
+            components_module.JiraServiceAccountAuthenticator(config=config, parameters={})
+
+    assert config["credentials"]["cloud_id"] == _SA_OAUTH_CLOUD_ID
+    assert urlopen.call_count == 1

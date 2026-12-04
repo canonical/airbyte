@@ -132,10 +132,8 @@ class JiraServiceAccountAuthenticator:
         creds = self.config.get("credentials", {})
         if creds.get("auth_type") != "Service Account":
             return
-        self._resolve_cloud_id()
-
-    def _resolve_cloud_id(self) -> None:
-        self.config["credentials"]["cloud_id"] = _resolve_cloud_id_from_domain(self.config["domain"])
+        if not creds.get("cloud_id"):
+            self.config["credentials"]["cloud_id"] = _resolve_cloud_id_from_domain(self.config["domain"])
 
     def get_auth_header(self) -> Mapping[str, str]:
         token = self.config["credentials"]["service_account_token"]
