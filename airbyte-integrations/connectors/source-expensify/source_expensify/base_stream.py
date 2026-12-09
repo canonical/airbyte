@@ -80,6 +80,15 @@ def _compute_max_date(row: Mapping[str, Any], fields: Tuple[str, ...]) -> Option
     return max(parsed_dates).isoformat()
 
 
+def _parse_cursor_value(value: str) -> Optional[datetime]:
+    """Parse a persisted ISO-8601 cursor value into an aware UTC datetime, or None if unparseable."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 class ResourceNotFoundError(Exception):
     """Raised when the requested Expensify resource doesn't exist (HTTP 410). Expensify returns
     this generic "Gone" status for a variety of missing resources (e.g. policy, export file)."""
@@ -243,6 +252,9 @@ class ExpensifyStream(Stream):
         # No report_state means no filter: Expensify includes reports in all states.
         self.report_state = ",".join(report_state) if report_state else None
         self.lookback_window_days = lookback_window_days
+        # Upper bound for persisted cursor values, so records with bogus future dates (e.g. an
+        # expense mistakenly dated 2040) can't push the state past the time of this sync.
+        self.sync_started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     @property
     def name(self) -> str:
@@ -268,16 +280,23 @@ class ExpensifyStream(Stream):
             value for value in (current_stream_state.get(self.cursor_field), latest_record.get(self.cursor_field)) if value
         ]
         if cursor_candidates:
-            new_state[self.cursor_field] = max(cursor_candidates)
+            new_state[self.cursor_field] = self._cap_cursor(max(cursor_candidates))
 
         # `export_cursor_field` drives the export window.
         export_cursor_candidates = [
             value for value in (current_stream_state.get(self.export_cursor_field), latest_record.get(self.export_cursor_field)) if value
         ]
         if export_cursor_candidates:
-            new_state[self.export_cursor_field] = max(export_cursor_candidates)
+            new_state[self.export_cursor_field] = self._cap_cursor(max(export_cursor_candidates))
 
         return new_state
+
+    def _cap_cursor(self, value: str) -> str:
+        """Cap a cursor value at the sync start time; future-dated records must not advance state past now."""
+        parsed = _parse_cursor_value(value)
+        if parsed is not None and parsed > _parse_cursor_value(self.sync_started_at):
+            return self.sync_started_at
+        return value
 
     def read_records(
         self,
@@ -361,7 +380,8 @@ class ExpensifyStream(Stream):
         export_start_date = self.start_date
         if state_export_cursor_value:
             # Expensify's export filter is date-only (YYYY-MM-DD)
-            state_cursor_date = state_export_cursor_value[:10]
+            # Cap at the sync start so a state already polluted by a future-dated record recovers.
+            state_cursor_date = self._cap_cursor(state_export_cursor_value)[:10]
             # Trail the resumed cursor back by `lookback_window_days`.
             lookback_date = (datetime.strptime(state_cursor_date, "%Y-%m-%d") - timedelta(days=self.lookback_window_days)).strftime(
                 "%Y-%m-%d"
