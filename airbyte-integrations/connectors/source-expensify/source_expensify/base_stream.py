@@ -252,8 +252,8 @@ class ExpensifyStream(Stream):
         # No report_state means no filter: Expensify includes reports in all states.
         self.report_state = ",".join(report_state) if report_state else None
         self.lookback_window_days = lookback_window_days
-        # Upper bound for persisted cursor values, so records with bogus future dates (e.g. an
-        # expense mistakenly dated 2040) can't push the state past the time of this sync.
+        # Upper bound for persisted cursor values, so records with future dates
+        # can't push the state past the time of this sync.
         self.sync_started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     @property

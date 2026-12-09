@@ -555,6 +555,74 @@ class TestGetUpdatedState:
             "createdOrSubmittedAt": "2026-08-09T00:00:00+00:00",
         }
 
+    def test_caps_future_dated_record_at_sync_start(self, stream):
+        stream.sync_started_at = "2026-09-15T12:00:00+00:00"
+        current_state = {"updatedAt": "2026-08-10T00:00:00+00:00", "createdOrSubmittedAt": "2026-08-01T00:00:00+00:00"}
+        latest_record = {
+            "reportID": "1",
+            "updatedAt": "2040-01-01T00:00:00+00:00",
+            "createdOrSubmittedAt": "2040-01-01T00:00:00+00:00",
+        }
+
+        assert stream.get_updated_state(current_state, latest_record) == {
+            "updatedAt": "2026-09-15T12:00:00+00:00",
+            "createdOrSubmittedAt": "2026-09-15T12:00:00+00:00",
+        }
+
+    def test_heals_state_already_in_the_future(self, stream):
+        stream.sync_started_at = "2026-09-15T12:00:00+00:00"
+        current_state = {"updatedAt": "2040-01-01T00:00:00+00:00", "createdOrSubmittedAt": "2040-01-01T00:00:00+00:00"}
+        latest_record = {
+            "reportID": "1",
+            "updatedAt": "2026-09-01T00:00:00+00:00",
+            "createdOrSubmittedAt": "2026-09-01T00:00:00+00:00",
+        }
+
+        assert stream.get_updated_state(current_state, latest_record) == {
+            "updatedAt": "2026-09-15T12:00:00+00:00",
+            "createdOrSubmittedAt": "2026-09-15T12:00:00+00:00",
+        }
+
+
+class TestFutureDatedState:
+    @freeze_time("2026-09-15 12:00:00")
+    def test_incremental_resume_from_future_state_is_capped_at_now(self):
+        stream = ExpensifyReportsStream(
+            name="reports",
+            partner_user_id="user-id",
+            partner_user_secret="user-secret",
+            start_date="2026-01-01",
+            lookback_window_days=0,
+        )
+        stream_state = {"updatedAt": "2040-01-01T00:00:00+00:00", "createdOrSubmittedAt": "2040-01-01T00:00:00+00:00"}
+
+        with (
+            patch.object(stream, "_trigger_export", return_value="reports.csv") as mock_trigger,
+            patch.object(stream, "_download_file", return_value="reportID,created\n1,2026-09-15\n"),
+        ):
+            records = list(stream.read_records(sync_mode=SyncMode.incremental, stream_state=stream_state))
+
+        mock_trigger.assert_called_once_with(start_date="2026-09-15", end_date="2026-09-15")
+        assert [r["reportID"] for r in records] == ["1"]
+
+    @freeze_time("2026-09-15 12:00:00")
+    def test_future_dated_record_is_emitted_unchanged(self):
+        stream = ExpensifyReportsStream(
+            name="reports",
+            partner_user_id="user-id",
+            partner_user_secret="user-secret",
+            start_date="2026-09-01",
+        )
+
+        with (
+            patch.object(stream, "_trigger_export", return_value="reports.csv"),
+            patch.object(stream, "_download_file", return_value="reportID,created\n1,2040-01-01\n"),
+        ):
+            records = list(stream.read_records(sync_mode=SyncMode.full_refresh))
+
+        assert records[0]["updatedAt"] == "2040-01-01T00:00:00+00:00"
+        assert records[0]["createdOrSubmittedAt"] == "2040-01-01T00:00:00+00:00"
+
 
 class TestTriggerExport:
     def test_trigger_export_uses_export_timeout(self, stream):
