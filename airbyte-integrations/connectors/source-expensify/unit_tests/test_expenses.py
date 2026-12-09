@@ -7,7 +7,8 @@ from freezegun import freeze_time
 from source_expensify.expenses import ExpensifyExpensesStream
 from source_expensify.source import SourceExpensify
 
-from airbyte_cdk.models import SyncMode
+from airbyte_cdk.models import FailureType, SyncMode
+from airbyte_cdk.utils.traced_exception import AirbyteTracedException
 
 
 @pytest.fixture
@@ -150,40 +151,44 @@ class TestGetUpdatedState:
             "createdAt": "2026-09-15T12:00:00+00:00",
         }
 
-    def test_heals_state_already_in_the_future(self, stream):
-        stream.sync_started_at = "2026-09-15T12:00:00+00:00"
-        current_state = {"updatedAt": "2040-01-01T00:00:00+00:00", "createdAt": "2040-01-01T00:00:00+00:00"}
-        latest_record = {
-            "transactionID": "1",
-            "updatedAt": "2026-09-01T00:00:00+00:00",
-            "createdAt": "2026-09-01T00:00:00+00:00",
-        }
-
-        assert stream.get_updated_state(current_state, latest_record) == {
-            "updatedAt": "2026-09-15T12:00:00+00:00",
-            "createdAt": "2026-09-15T12:00:00+00:00",
-        }
-
 
 class TestFutureDatedState:
+    @pytest.mark.parametrize("field", ["updatedAt", "createdAt"])
     @freeze_time("2026-09-15 12:00:00")
-    def test_incremental_resume_from_future_state_is_capped_at_now(self):
+    def test_incremental_sync_fails_when_saved_cursor_is_in_the_future(self, field):
         stream = ExpensifyExpensesStream(
             name="expenses",
             partner_user_id="user-id",
             partner_user_secret="user-secret",
             start_date="2026-01-01",
-            lookback_window_days=0,
+        )
+        stream_state = {"updatedAt": "2026-09-01T00:00:00+00:00", "createdAt": "2026-09-01T00:00:00+00:00"}
+        stream_state[field] = "2040-01-01T00:00:00+00:00"
+
+        with patch.object(stream, "_trigger_export") as mock_trigger:
+            with pytest.raises(AirbyteTracedException) as exc_info:
+                list(stream.read_records(sync_mode=SyncMode.incremental, stream_state=stream_state))
+
+        assert exc_info.value.failure_type == FailureType.config_error
+        assert field in exc_info.value.message
+        mock_trigger.assert_not_called()
+
+    @freeze_time("2026-09-15 12:00:00")
+    def test_full_refresh_ignores_future_saved_cursor(self):
+        stream = ExpensifyExpensesStream(
+            name="expenses",
+            partner_user_id="user-id",
+            partner_user_secret="user-secret",
+            start_date="2026-09-01",
         )
         stream_state = {"updatedAt": "2040-01-01T00:00:00+00:00", "createdAt": "2040-01-01T00:00:00+00:00"}
 
         with (
-            patch.object(stream, "_trigger_export", return_value="expenses.csv") as mock_trigger,
-            patch.object(stream, "_download_file", return_value="transactionID,created\n1,2026-09-15\n"),
+            patch.object(stream, "_trigger_export", return_value="expenses.csv"),
+            patch.object(stream, "_download_file", return_value="transactionID,created\n1,2026-09-10\n"),
         ):
-            records = list(stream.read_records(sync_mode=SyncMode.incremental, stream_state=stream_state))
+            records = list(stream.read_records(sync_mode=SyncMode.full_refresh, stream_state=stream_state))
 
-        mock_trigger.assert_called_once_with(start_date="2026-09-15", end_date="2026-09-15")
         assert [r["transactionID"] for r in records] == ["1"]
 
 

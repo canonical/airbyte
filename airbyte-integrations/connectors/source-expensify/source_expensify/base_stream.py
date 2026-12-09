@@ -376,12 +376,13 @@ class ExpensifyStream(Stream):
         instead of re-exporting (and re-scanning) the full configured date range every time.
         """
         stream_state = stream_state or {}
+        if sync_mode == SyncMode.incremental:
+            self._check_state_not_in_future(stream_state)
         state_export_cursor_value = stream_state.get(self.export_cursor_field) if sync_mode == SyncMode.incremental else None
         export_start_date = self.start_date
         if state_export_cursor_value:
             # Expensify's export filter is date-only (YYYY-MM-DD)
-            # Cap at the sync start so a state already polluted by a future-dated record recovers.
-            state_cursor_date = self._cap_cursor(state_export_cursor_value)[:10]
+            state_cursor_date = state_export_cursor_value[:10]
             # Trail the resumed cursor back by `lookback_window_days`.
             lookback_date = (datetime.strptime(state_cursor_date, "%Y-%m-%d") - timedelta(days=self.lookback_window_days)).strftime(
                 "%Y-%m-%d"
@@ -389,6 +390,29 @@ class ExpensifyStream(Stream):
             export_start_date = max(self.start_date, lookback_date)
 
         return export_start_date
+
+    def _check_state_not_in_future(self, stream_state: Mapping[str, Any]) -> None:
+        """
+        Fail the sync if a saved cursor is later than the sync start time.
+
+        Such a state can only come from a future-dated record saved before cursors were capped.
+        There's no safe point to resume from automatically: resuming from "now" minus the lookback
+        window would silently skip anything changed earlier, so the state must be fixed by hand.
+        """
+        sync_started_at = _parse_cursor_value(self.sync_started_at)
+        for field in (self.cursor_field, self.export_cursor_field):
+            value = stream_state.get(field)
+            parsed = _parse_cursor_value(value) if value else None
+            if parsed is not None and parsed > sync_started_at:
+                raise AirbyteTracedException(
+                    internal_message=f"Stream state {field}={value} is later than the sync start time {self.sync_started_at}.",
+                    message=(
+                        f"The saved state for the {self.name} stream has a cursor in the future ({field}={value}), "
+                        "so new records would never be synced. Update the connection state to set the cursors "
+                        "to the date of the last successful sync, or reset the stream."
+                    ),
+                    failure_type=FailureType.config_error,
+                )
 
     def _retrieve_csv(self, export_start_date: str, export_end_date: str) -> str:
         """
