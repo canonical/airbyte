@@ -41,6 +41,10 @@ MAX_RETRIES = 5
 RETRY_FACTOR = 5
 RATE_LIMIT_BACKOFF_SECONDS = 10.0
 
+REQUEST_TIMEOUT_SECONDS = 60
+# Expensify builds the export before responding, which can take minutes for a busy month.
+EXPORT_REQUEST_TIMEOUT_SECONDS = 300
+
 # Lookback window for incremental syncs, reducing risk of missing report state transitions.
 DEFAULT_LOOKBACK_WINDOW_DAYS = 30
 
@@ -76,6 +80,15 @@ def _compute_max_date(row: Mapping[str, Any], fields: Tuple[str, ...]) -> Option
     return max(parsed_dates).isoformat()
 
 
+def _parse_cursor_value(value: str) -> Optional[datetime]:
+    """Parse a persisted ISO-8601 cursor value into an aware UTC datetime, or None if unparseable."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 class ResourceNotFoundError(Exception):
     """Raised when the requested Expensify resource doesn't exist (HTTP 410). Expensify returns
     this generic "Gone" status for a variety of missing resources (e.g. policy, export file)."""
@@ -87,6 +100,10 @@ class CredentialsInvalidError(Exception):
 
 class RateLimitExceededError(Exception):
     """Raised when the Expensify API rate limit is exceeded (HTTP 429)."""
+
+
+class RequestTimeoutError(Exception):
+    """Raised when Expensify doesn't respond within the read timeout."""
 
 
 def _load_export_template(template_path: str) -> str:
@@ -127,14 +144,24 @@ def _map_response_code_to_exception(response_code: int) -> None:
 
 @user_defined_backoff_handler(max_tries=MAX_RETRIES)
 @default_backoff_handler(max_tries=MAX_RETRIES, factor=RETRY_FACTOR)
-def _send_request(payload: Mapping[str, Any]) -> requests.Response:
+def _send_request(
+    payload: Mapping[str, Any], timeout: float = REQUEST_TIMEOUT_SECONDS, retry_on_read_timeout: bool = True
+) -> requests.Response:
     """
     Send the actual HTTP request to the Expensify Integration Server, retrying it using the
     Airbyte CDK's standard backoff handlers: HTTP 429 responses back off for a fixed duration,
     transient 5xx/connection errors are retried with exponential backoff, and all other 4xx
     errors are treated as permanent failures and raised immediately without retrying.
+
+    Read timeouts are retried unless `retry_on_read_timeout` is False (used for exports, where a
+    retry just repeats the same slow request).
     """
-    response = requests.post(EXPENSIFY_URL, data=payload, timeout=60)
+    try:
+        response = requests.post(EXPENSIFY_URL, data=payload, timeout=timeout)
+    except requests.exceptions.ReadTimeout as e:
+        if retry_on_read_timeout:
+            raise
+        raise RequestTimeoutError(f"Expensify did not respond within {timeout} seconds.") from e
     if response.status_code == requests.codes.too_many_requests:
         raise UserDefinedBackoffException(backoff=RATE_LIMIT_BACKOFF_SECONDS, request=response.request, response=response)
     if response.status_code >= 500:
@@ -146,7 +173,12 @@ def _send_request(payload: Mapping[str, Any]) -> requests.Response:
     return response
 
 
-def _post_job_description(job_description: Mapping[str, Any], template: Optional[str] = None) -> requests.Response:
+def _post_job_description(
+    job_description: Mapping[str, Any],
+    template: Optional[str] = None,
+    timeout: float = REQUEST_TIMEOUT_SECONDS,
+    retry_on_read_timeout: bool = True,
+) -> requests.Response:
     """
     Send a requestJobDescription to the Expensify Integration Server.
 
@@ -158,7 +190,7 @@ def _post_job_description(job_description: Mapping[str, Any], template: Optional
     payload = {"requestJobDescription": json.dumps(job_description)}
     if template is not None:
         payload["template"] = template
-    response = _send_request(payload)
+    response = _send_request(payload, timeout=timeout, retry_on_read_timeout=retry_on_read_timeout)
 
     # Expensify returns HTTP 200 even for some error conditions, with a JSON error body
     # like {"responseMessage": "...", "responseCode": 500}. Detect and surface those.
@@ -220,6 +252,9 @@ class ExpensifyStream(Stream):
         # No report_state means no filter: Expensify includes reports in all states.
         self.report_state = ",".join(report_state) if report_state else None
         self.lookback_window_days = lookback_window_days
+        # Upper bound for persisted cursor values, so records with future dates
+        # can't push the state past the time of this sync.
+        self.sync_started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
     @property
     def name(self) -> str:
@@ -245,16 +280,23 @@ class ExpensifyStream(Stream):
             value for value in (current_stream_state.get(self.cursor_field), latest_record.get(self.cursor_field)) if value
         ]
         if cursor_candidates:
-            new_state[self.cursor_field] = max(cursor_candidates)
+            new_state[self.cursor_field] = self._cap_cursor(max(cursor_candidates))
 
         # `export_cursor_field` drives the export window.
         export_cursor_candidates = [
             value for value in (current_stream_state.get(self.export_cursor_field), latest_record.get(self.export_cursor_field)) if value
         ]
         if export_cursor_candidates:
-            new_state[self.export_cursor_field] = max(export_cursor_candidates)
+            new_state[self.export_cursor_field] = self._cap_cursor(max(export_cursor_candidates))
 
         return new_state
+
+    def _cap_cursor(self, value: str) -> str:
+        """Cap a cursor value at the sync start time; future-dated records must not advance state past now."""
+        parsed = _parse_cursor_value(value)
+        if parsed is not None and parsed > _parse_cursor_value(self.sync_started_at):
+            return self.sync_started_at
+        return value
 
     def read_records(
         self,
@@ -334,6 +376,8 @@ class ExpensifyStream(Stream):
         instead of re-exporting (and re-scanning) the full configured date range every time.
         """
         stream_state = stream_state or {}
+        if sync_mode == SyncMode.incremental:
+            self._check_state_not_in_future(stream_state)
         state_export_cursor_value = stream_state.get(self.export_cursor_field) if sync_mode == SyncMode.incremental else None
         export_start_date = self.start_date
         if state_export_cursor_value:
@@ -346,6 +390,29 @@ class ExpensifyStream(Stream):
             export_start_date = max(self.start_date, lookback_date)
 
         return export_start_date
+
+    def _check_state_not_in_future(self, stream_state: Mapping[str, Any]) -> None:
+        """
+        Fail the sync if a saved cursor is later than the sync start time.
+
+        Such a state can only come from a future-dated record saved before cursors were capped.
+        There's no safe point to resume from automatically: resuming from "now" minus the lookback
+        window would silently skip anything changed earlier, so the state must be fixed by hand.
+        """
+        sync_started_at = _parse_cursor_value(self.sync_started_at)
+        for field in (self.cursor_field, self.export_cursor_field):
+            value = stream_state.get(field)
+            parsed = _parse_cursor_value(value) if value else None
+            if parsed is not None and parsed > sync_started_at:
+                raise AirbyteTracedException(
+                    internal_message=f"Stream state {field}={value} is later than the sync start time {self.sync_started_at}.",
+                    message=(
+                        f"The saved state for the {self.name} stream has a cursor in the future ({field}={value}), "
+                        "so new records would never be synced. Update the connection state to set the cursors "
+                        "to the date of the last successful sync, or reset the stream."
+                    ),
+                    failure_type=FailureType.config_error,
+                )
 
     def _retrieve_csv(self, export_start_date: str, export_end_date: str) -> str:
         """
@@ -379,6 +446,16 @@ class ExpensifyStream(Stream):
                     "Please verify your Partner User ID and Partner User Secret."
                 ),
                 failure_type=FailureType.config_error,
+            ) from e
+        except RequestTimeoutError as e:
+            raise AirbyteTracedException(
+                internal_message=str(e),
+                message=(
+                    f"Expensify took longer than {EXPORT_REQUEST_TIMEOUT_SECONDS} seconds to generate the {self.name} export "
+                    f"for {export_start_date} to {export_end_date}. This is usually because the date range holds a lot of data. "
+                    "Please try again later."
+                ),
+                failure_type=FailureType.transient_error,
             ) from e
         self.logger.info(f"Triggered Expensify export for file {file_name}.")
 
@@ -417,7 +494,12 @@ class ExpensifyStream(Stream):
             "inputSettings": input_settings,
             "outputSettings": {"fileExtension": "csv"},
         }
-        response = _post_job_description(job_description, template=_load_export_template(self.export_template_path))
+        response = _post_job_description(
+            job_description,
+            template=_load_export_template(self.export_template_path),
+            timeout=EXPORT_REQUEST_TIMEOUT_SECONDS,
+            retry_on_read_timeout=False,
+        )
         return response.text.strip()
 
     def _download_file(self, file_name: str) -> str:
