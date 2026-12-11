@@ -31,10 +31,10 @@ def _catalog(stream: str) -> ConfiguredAirbyteCatalog:
     return CatalogBuilder().with_stream(stream, SyncMode.full_refresh).build()
 
 
-def _read(stream: str):
+def _read(stream: str, config: Dict[str, Any] = CONFIG):
     catalog = _catalog(stream)
-    source = ConcurrentDeclarativeSource(catalog=catalog, config=CONFIG, state=None, source_config=MANIFEST)
-    return read(source, CONFIG, catalog)
+    source = ConcurrentDeclarativeSource(catalog=catalog, config=config, state=None, source_config=MANIFEST)
+    return read(source, config, catalog)
 
 
 def _mock_export(m: requests_mock.Mocker, list_path: str, export_path: str, final_status: str = "SUCCESS") -> None:
@@ -121,7 +121,145 @@ def test_failed_export_job_is_reported(status: str) -> None:
         assert output.errors
 
 
+def test_report_model_export_exports_each_worksheet_of_each_output() -> None:
+    outputs = {
+        "object": "list",
+        "data": {
+            "object": "list",
+            "total_count": 1,
+            "data": [
+                {
+                    "id": "out-1",
+                    "report_model_id": "rm-1",
+                    "report_model_name": "IFRS",
+                    "period_date": "2025-12-31",
+                    "is_locked": True,
+                    "worksheets": [{"id": "ws-a", "name": "Cost Listing"}, {"id": "ws-b", "name": "JE Split"}],
+                }
+            ],
+        },
+    }
+    with requests_mock.Mocker() as m:
+        m.get(f"{API}/report-models/exports", json=outputs)
+
+        def create_job(request, context):
+            context.status_code = 202
+            worksheet = request.json()["worksheet_uuid"]
+            return {"object": "job", "id": f"job-{worksheet}", "status": "PENDING", "details": {}}
+
+        m.post(f"{API}/report-models/export-worksheet/", json=create_job)
+        for worksheet in ("ws-a", "ws-b"):
+            url = f"https://ciq-captivateiq-prd-app-downloads.s3.amazonaws.com/{worksheet}.csv?Signature=sig"
+            m.get(
+                f"{API}/jobs/job-{worksheet}/",
+                json={"id": f"job-{worksheet}", "status": "SUCCESS", "details": {"download_url": url}},
+            )
+            m.get(url, text=f"Plan Name,Amount\nplan-{worksheet},1\n")
+
+        output = _read("report-model-worksheet-records-export", {**CONFIG, "report_model_names": ["IFRS"]})
+
+        assert not output.errors, output.errors
+        bodies = sorted((r.json() for r in m.request_history if r.method == "POST"), key=lambda b: b["worksheet_uuid"])
+        # `reprocess` is not sent, so CaptivateIQ uses its default (false) and never recalculates.
+        assert bodies == [
+            {"report_model_uuid": "rm-1", "worksheet_uuid": "ws-a", "period_date": "2025-12-31"},
+            {"report_model_uuid": "rm-1", "worksheet_uuid": "ws-b", "period_date": "2025-12-31"},
+        ]
+        records = sorted((r.record.data for r in output.records), key=lambda r: r["worksheet_id"])
+        assert records == [
+            {
+                "data": {"Plan Name": "plan-ws-a", "Amount": "1"},
+                "report_model_id": "rm-1",
+                "report_model_name": "IFRS",
+                "period_date": "2025-12-31",
+                "is_locked": True,
+                "worksheet_id": "ws-a",
+                "worksheet_name": "Cost Listing",
+            },
+            {
+                "data": {"Plan Name": "plan-ws-b", "Amount": "1"},
+                "report_model_id": "rm-1",
+                "report_model_name": "IFRS",
+                "period_date": "2025-12-31",
+                "is_locked": True,
+                "worksheet_id": "ws-b",
+                "worksheet_name": "JE Split",
+            },
+        ]
+
+
 def test_nest_record_under_data_moves_every_column() -> None:
     record = {"Unique ID": "u-1", "data": "a column literally named data", "Amount": None}
     NestRecordUnderData().transform(record)
     assert record == {"data": {"Unique ID": "u-1", "data": "a column literally named data", "Amount": None}}
+
+
+def _output(output_id: str, name: str, period_date: str, is_locked: bool) -> Dict[str, Any]:
+    return {
+        "id": output_id,
+        "report_model_id": f"rm-{name}",
+        "report_model_name": name,
+        "period_date": period_date,
+        "is_locked": is_locked,
+        "worksheets": [{"id": f"ws-{output_id}", "name": "Sheet"}],
+    }
+
+
+FILTER_OUTPUTS = [
+    _output("ifrs-2024", "IFRS", "2024-12-31", True),
+    _output("ifrs-2025", "IFRS", "2025-12-31", True),
+    _output("ifrs-2026", "IFRS", "2026-06-30", False),
+    _output("mbo-2025", "MBO Performance", "2025-03-31", False),
+    _output("sdr-2022", "SDR", "2022-03-31", False),
+]
+
+
+def _exported_worksheets(config: Dict[str, Any]):
+    """Runs the report model stream and returns the worksheets an export was requested for."""
+    with requests_mock.Mocker() as m:
+        m.get(f"{API}/report-models/exports", json={"object": "list", "data": {"object": "list", "data": FILTER_OUTPUTS}})
+
+        def create_job(request, context):
+            context.status_code = 202
+            return {"object": "job", "id": f"job-{request.json()['worksheet_uuid']}", "status": "PENDING", "details": {}}
+
+        m.post(f"{API}/report-models/export-worksheet/", json=create_job)
+        for output in FILTER_OUTPUTS:
+            worksheet = output["worksheets"][0]["id"]
+            url = f"https://ciq-captivateiq-prd-app-downloads.s3.amazonaws.com/{worksheet}.csv?Signature=sig"
+            m.get(f"{API}/jobs/job-{worksheet}/", json={"id": f"job-{worksheet}", "status": "SUCCESS", "details": {"download_url": url}})
+            m.get(url, text="Amount\n1\n")
+
+        output = _read("report-model-worksheet-records-export", {**CONFIG, **config})
+        assert not output.errors, output.errors
+        exported = sorted(r.json()["worksheet_uuid"] for r in m.request_history if r.method == "POST")
+        return exported, output
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        pytest.param({}, [], id="no names configured: nothing exported"),
+        pytest.param({"report_model_names": ["IFRS"]}, ["ws-ifrs-2024", "ws-ifrs-2025", "ws-ifrs-2026"], id="names"),
+        pytest.param(
+            {"report_model_names": ["IFRS", "MBO Performance"], "report_model_from_period_date": "2025-03-31"},
+            ["ws-ifrs-2025", "ws-ifrs-2026", "ws-mbo-2025"],
+            id="from period date is inclusive",
+        ),
+        pytest.param({"report_model_names": ["IFRS"], "report_model_unlocked_only": True}, ["ws-ifrs-2026"], id="unlocked only"),
+        pytest.param(
+            {"report_model_names": ["IFRS", "SDR"], "report_model_from_period_date": "2025-01-01", "report_model_unlocked_only": True},
+            ["ws-ifrs-2026"],
+            id="all filters combined",
+        ),
+    ],
+)
+def test_report_model_filters(config: Dict[str, Any], expected: List[str]) -> None:
+    exported, _ = _exported_worksheets(config)
+    assert exported == expected
+
+
+def test_unknown_report_model_name_is_logged() -> None:
+    exported, output = _exported_worksheets({"report_model_names": ["IFRS", "Renamed Model"]})
+    assert exported == ["ws-ifrs-2024", "ws-ifrs-2025", "ws-ifrs-2026"]
+    assert any("Renamed Model" in log.log.message for log in output.logs)
