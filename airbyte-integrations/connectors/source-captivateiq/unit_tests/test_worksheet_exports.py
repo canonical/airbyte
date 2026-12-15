@@ -263,3 +263,43 @@ def test_unknown_report_model_name_is_logged() -> None:
     exported, output = _exported_worksheets({"report_model_names": ["IFRS", "Renamed Model"]})
     assert exported == ["ws-ifrs-2024", "ws-ifrs-2025", "ws-ifrs-2026"]
     assert any("Renamed Model" in log.log.message for log in output.logs)
+
+
+def test_report_model_outputs_are_read_across_pages() -> None:
+    """Outputs on every page are exported, and configured names are only reported
+    as missing once the last page is read, so a name found on a later page isn't."""
+    first_page = [_output("ifrs-2025", "IFRS", "2025-12-31", True)]
+    second_page = [_output("mbo-2025", "MBO Performance", "2025-03-31", False)]
+    next_url = f"{API}/report-models/exports?offset=100"
+    with requests_mock.Mocker() as m:
+
+        def list_outputs(request, context):
+            if request.qs.get("offset") == ["100"]:
+                return {"object": "list", "data": {"object": "list", "data": second_page}}
+            return {"object": "list", "next": next_url, "data": {"object": "list", "data": first_page}}
+
+        m.get(f"{API}/report-models/exports", json=list_outputs)
+
+        def create_job(request, context):
+            context.status_code = 202
+            return {"object": "job", "id": f"job-{request.json()['worksheet_uuid']}", "status": "PENDING", "details": {}}
+
+        m.post(f"{API}/report-models/export-worksheet/", json=create_job)
+        for output in first_page + second_page:
+            worksheet = output["worksheets"][0]["id"]
+            url = f"https://ciq-captivateiq-prd-app-downloads.s3.amazonaws.com/{worksheet}.csv?Signature=sig"
+            m.get(f"{API}/jobs/job-{worksheet}/", json={"id": f"job-{worksheet}", "status": "SUCCESS", "details": {"download_url": url}})
+            m.get(url, text="Amount\n1\n")
+
+        output = _read(
+            "report-model-worksheet-records-export",
+            {**CONFIG, "report_model_names": ["IFRS", "MBO Performance", "Renamed Model"]},
+        )
+
+        assert not output.errors, output.errors
+        list_requests = [r for r in m.request_history if r.path.endswith("/report-models/exports")]
+        assert len(list_requests) == 2
+        exported = sorted(r.json()["worksheet_uuid"] for r in m.request_history if r.method == "POST")
+        assert exported == ["ws-ifrs-2025", "ws-mbo-2025"]
+        warnings = [log.log.message for log in output.logs if "No report model output matches" in log.log.message]
+        assert warnings == ["No report model output matches these configured names: ['Renamed Model']"]
