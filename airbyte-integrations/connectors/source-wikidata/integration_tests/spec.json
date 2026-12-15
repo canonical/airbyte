@@ -1,0 +1,126 @@
+{
+  "connectionSpecification": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Wikidata Source Spec",
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+      "contact"
+    ],
+    "properties": {
+      "contact": {
+        "type": "string",
+        "title": "Contact",
+        "description": "Email address or URL that Wikimedia can use to reach the operator. It is sent in the User-Agent header, as required by the Wikimedia User-Agent policy.",
+        "examples": [
+          "business-data-integrations@example.com"
+        ],
+        "order": 0
+      },
+      "endpoint_url": {
+        "type": "string",
+        "title": "SPARQL endpoint URL",
+        "description": "Wikidata Query Service SPARQL endpoint.",
+        "default": "https://query-next.wikidata.org/sparql",
+        "pattern": "^https://\\S+$",
+        "order": 1
+      },
+      "organization_types": {
+        "type": "array",
+        "title": "Organization types",
+        "description": "Direct instance-of (P31) types read by the organization streams. Only organizations with an official website (P856) are included.",
+        "items": {
+          "type": "string",
+          "pattern": "^Q[1-9][0-9]*$"
+        },
+        "default": [
+          "Q4830453",
+          "Q783794",
+          "Q43229",
+          "Q3918",
+          "Q327333",
+          "Q16917",
+          "Q163740"
+        ],
+        "order": 2
+      },
+      "claim_properties": {
+        "type": "array",
+        "title": "Claim properties",
+        "description": "Properties read by the organization_claims stream.",
+        "items": {
+          "type": "string",
+          "pattern": "^P[1-9][0-9]*$"
+        },
+        "default": [
+          "P17",
+          "P159",
+          "P31",
+          "P452",
+          "P1454",
+          "P414",
+          "P571",
+          "P749",
+          "P355",
+          "P127",
+          "P1278",
+          "P5531",
+          "P946",
+          "P249",
+          "P2622",
+          "P1320",
+          "P4264",
+          "P6782"
+        ],
+        "order": 3
+      },
+      "quantity_properties": {
+        "type": "array",
+        "title": "Quantity properties",
+        "description": "Quantity properties read by the organization_quantities stream.",
+        "items": {
+          "type": "string",
+          "pattern": "^P[1-9][0-9]*$"
+        },
+        "default": [
+          "P2139",
+          "P1128"
+        ],
+        "order": 4
+      },
+      "languages": {
+        "type": "array",
+        "title": "Label languages",
+        "description": "Language codes for labels and aliases in the organization_names stream.",
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z]{2,3}(-[a-z0-9]+)*$"
+        },
+        "default": [
+          "en"
+        ],
+        "order": 5
+      },
+      "page_size": {
+        "type": "integer",
+        "title": "Page size",
+        "description": "Entities fetched per SPARQL request. Each request returns all facts for this many entities, so rows per page can be higher.",
+        "default": 2500,
+        "minimum": 1,
+        "maximum": 20000,
+        "order": 6
+      },
+      "num_workers": {
+        "type": "integer",
+        "title": "Concurrent requests",
+        "description": "Maximum number of SPARQL queries run at the same time. Higher values make WDQS answer each query more slowly and can push heavy queries past its 60-second limit.",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 4,
+        "order": 7
+      }
+    }
+  },
+  "supportsNormalization": false,
+  "supportsDBT": false
+}

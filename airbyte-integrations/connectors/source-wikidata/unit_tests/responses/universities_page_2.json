@@ -1,0 +1,34 @@
+{
+ "head": {
+  "vars": [
+   "wikidata_qid",
+   "label_en",
+   "country_qids",
+   "country_labels_en",
+   "websites",
+   "enwiki_url",
+   "inception_date",
+   "dissolved_date"
+  ]
+ },
+ "results": {
+  "bindings": [
+   {
+    "wikidata_qid": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q3"
+    },
+    "label_en": {
+     "type": "literal",
+     "value": "Gamma College",
+     "xml:lang": "en"
+    },
+    "dissolved_date": {
+     "type": "literal",
+     "value": "2027-06-30T00:00:00Z",
+     "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+    }
+   }
+  ]
+ }
+}

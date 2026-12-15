@@ -1,0 +1,73 @@
+// source-wikidata stream model. All keys are Wikidata IDs; Q-ids in
+// value/unit/type columns refer to other Wikidata items (not synced as a stream).
+
+Table universities {
+  wikidata_qid varchar [pk]
+  label_en varchar
+  country_qids varchar [note: 'country QIDs, semicolon-separated']
+  country_labels_en varchar
+  websites varchar [note: 'official websites, space-separated']
+  enwiki_url varchar
+  inception_date varchar
+  dissolved_date varchar
+}
+
+Table university_lifecycle_dates {
+  statement_id varchar [pk]
+  wikidata_qid varchar
+  event_type varchar [note: 'founded (inception) or defunct (dissolved)']
+  property_id varchar
+  event_date varchar
+  date_precision varchar [note: '9 year, 10 month, 11 day']
+  rank varchar
+}
+
+Ref: university_lifecycle_dates.wikidata_qid > universities.wikidata_qid
+
+Table organization_websites {
+  airbyte_unique_id varchar [pk, note: 'md5 of wikidata_qid, direct_type_qid, website joined with |']
+  wikidata_qid varchar
+  direct_type_qid varchar
+  website varchar
+  indexes { (wikidata_qid, direct_type_qid, website) [unique] }
+}
+
+Table organization_names {
+  airbyte_unique_id varchar [pk, note: 'md5 of wikidata_qid, direct_type_qid, name_kind, language, value joined with |']
+  wikidata_qid varchar
+  direct_type_qid varchar
+  name_kind varchar [note: 'label, alias, native label (P1705), official name (P1448), short name (P1813)']
+  language varchar
+  value varchar
+  indexes { (wikidata_qid, direct_type_qid, name_kind, language, value) [unique] }
+}
+
+Table organization_claims {
+  airbyte_unique_id varchar [pk, note: 'md5 of statement_id, direct_type_qid joined with |']
+  statement_id varchar
+  direct_type_qid varchar
+  wikidata_qid varchar
+  property_id varchar
+  value varchar
+  value_datatype varchar
+  rank varchar
+  indexes { (statement_id, direct_type_qid) [unique] }
+}
+
+Table organization_quantities {
+  airbyte_unique_id varchar [pk, note: 'md5 of statement_id, direct_type_qid joined with |']
+  statement_id varchar
+  direct_type_qid varchar
+  wikidata_qid varchar
+  property_id varchar
+  amount varchar
+  unit_qid varchar
+  point_in_time varchar
+  rank varchar
+  indexes { (statement_id, direct_type_qid) [unique] }
+}
+
+// An organization's facts share (wikidata_qid, direct_type_qid) across streams.
+Ref: organization_names.(wikidata_qid, direct_type_qid) > organization_websites.(wikidata_qid, direct_type_qid)
+Ref: organization_claims.(wikidata_qid, direct_type_qid) > organization_websites.(wikidata_qid, direct_type_qid)
+Ref: organization_quantities.(wikidata_qid, direct_type_qid) > organization_websites.(wikidata_qid, direct_type_qid)

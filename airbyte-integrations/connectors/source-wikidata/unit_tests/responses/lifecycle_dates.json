@@ -1,0 +1,126 @@
+{
+ "head": {
+  "vars": [
+   "batch_max",
+   "batch_size",
+   "wikidata_qid",
+   "statement_id",
+   "event_type",
+   "property_id",
+   "event_date",
+   "date_precision",
+   "rank"
+  ]
+ },
+ "results": {
+  "bindings": [
+   {
+    "batch_max": {
+     "type": "literal",
+     "value": "http://www.wikidata.org/entity/Q3"
+    },
+    "batch_size": {
+     "type": "literal",
+     "value": "3",
+     "datatype": "http://www.w3.org/2001/XMLSchema#int"
+    }
+   },
+   {
+    "wikidata_qid": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q1"
+    },
+    "statement_id": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/statement/Q1-F1"
+    },
+    "event_type": {
+     "type": "literal",
+     "value": "founded"
+    },
+    "property_id": {
+     "type": "literal",
+     "value": "P571"
+    },
+    "event_date": {
+     "type": "literal",
+     "value": "1905-01-01T00:00:00Z",
+     "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+    },
+    "date_precision": {
+     "type": "literal",
+     "value": "9",
+     "datatype": "http://www.w3.org/2001/XMLSchema#int"
+    },
+    "rank": {
+     "type": "uri",
+     "value": "http://wikiba.se/ontology#NormalRank"
+    }
+   },
+   {
+    "wikidata_qid": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q1"
+    },
+    "statement_id": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/statement/Q1-F2"
+    },
+    "event_type": {
+     "type": "literal",
+     "value": "founded"
+    },
+    "property_id": {
+     "type": "literal",
+     "value": "P571"
+    },
+    "event_date": {
+     "type": "literal",
+     "value": "2026-03-15T00:00:00Z",
+     "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+    },
+    "date_precision": {
+     "type": "literal",
+     "value": "11",
+     "datatype": "http://www.w3.org/2001/XMLSchema#int"
+    },
+    "rank": {
+     "type": "uri",
+     "value": "http://wikiba.se/ontology#PreferredRank"
+    }
+   },
+   {
+    "wikidata_qid": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q3"
+    },
+    "statement_id": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/statement/Q3-D1"
+    },
+    "event_type": {
+     "type": "literal",
+     "value": "defunct"
+    },
+    "property_id": {
+     "type": "literal",
+     "value": "P576"
+    },
+    "event_date": {
+     "type": "literal",
+     "value": "2027-03-01T00:00:00Z",
+     "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+    },
+    "date_precision": {
+     "type": "literal",
+     "value": "11",
+     "datatype": "http://www.w3.org/2001/XMLSchema#int"
+    },
+    "rank": {
+     "type": "uri",
+     "value": "http://wikiba.se/ontology#NormalRank"
+    }
+   }
+  ]
+ }
+}

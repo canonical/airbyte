@@ -1,0 +1,24 @@
+{
+ "head": {
+  "vars": [
+   "batch_max",
+   "batch_size",
+   "wikidata_qid",
+   "statement_id",
+   "value",
+   "value_datatype",
+   "rank"
+  ]
+ },
+ "results": {
+  "bindings": [
+   {
+    "batch_size": {
+     "type": "literal",
+     "value": "0",
+     "datatype": "http://www.w3.org/2001/XMLSchema#int"
+    }
+   }
+  ]
+ }
+}

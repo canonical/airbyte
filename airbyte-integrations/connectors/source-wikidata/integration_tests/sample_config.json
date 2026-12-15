@@ -1,0 +1,8 @@
+{
+  "contact": "<your-team-email>@example.com",
+  "page_size": 5000,
+  "organization_types": ["Q16917"],
+  "claim_properties": ["P17", "P571"],
+  "quantity_properties": ["P1128"],
+  "languages": ["en"]
+}
