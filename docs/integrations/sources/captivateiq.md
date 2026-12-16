@@ -53,15 +53,18 @@ This connector outputs the following streams:
 The three `*-records-export` streams use CaptivateIQ's asynchronous export endpoints. Exports are generated in full on every sync, so large workspaces can take a long time to sync these streams. Each record holds the exported row's columns in a `data` object. All values arrive as text.
 
 - `data-worksheet-records-export` and `transformation-worksheet-records-export` return every column of each worksheet, including derived and transformed columns, unlike `data-worksheet-records`, which only returns raw values. Each record also has `parent_id`, the worksheet ID. Join it to the `id` of the `data-worksheets-list` or `transformation-worksheets` stream to get the worksheet's name.
-- `report-model-worksheet-records-export` exports every worksheet of the report model outputs selected by the report model options below (one output per report model and period date). The data is the stored snapshot of the worksheet for that period, the same as the CSV downloaded from the CaptivateIQ UI. Each record also has `report_model_id`, `report_model_name`, `period_date`, `is_locked`, `worksheet_id` and `worksheet_name`. Syncs never ask CaptivateIQ to reprocess a report model.
+- `report-model-worksheet-records-export` exports report model worksheets selected by the report model options below, in two ways. For `report_model_names`, it exports every worksheet of the report models' stored outputs (one output per report model and period date): the stored snapshot of the worksheet for that period, the same as the CSV downloaded from the CaptivateIQ UI. For `report_models`, it exports the configured worksheets' current records with the report model records export endpoint, once per period date of the report model, or once for a visualization report model, which has no periods. This also covers worksheets that are in no stored output. Each record also has `export_type` (`report_output` or `report_model_records`), `report_model_id`, `report_model_name`, `period_date`, `is_locked`, `worksheet_id` and `worksheet_name`; `period_date` is absent for visualization report models, and `is_locked` is absent for `report_model_records`. Syncs never ask CaptivateIQ to reprocess a report model.
 
 Report model outputs can be very large, so the report model stream only exports what these options select:
 
 | Option | Description |
 | :----- | :---------- |
-| `report_model_names` | Names of the report models to export, exactly as shown in CaptivateIQ. If empty, no report models are exported. A configured name that matches no report model (for example after a rename) is logged as a warning. |
-| `report_model_from_period_date` | Only export outputs with a period date on or after this date (`YYYY-MM-DD`). If empty, every period is exported. |
-| `report_model_unlocked_only` | Only export outputs whose period is not locked. Defaults to `false`. |
+| `report_model_names` | Names of the report models to export, exactly as shown in CaptivateIQ. Every worksheet of their stored outputs is exported. A configured name that matches no report model (for example after a rename) is logged as a warning. |
+| `report_models` | Worksheets to export, one entry per worksheet, each with a `report_model_uuid` and a `worksheet_uuid`. Both UUIDs are listed by the `report-models` stream: `id`, and `id` under `worksheets`. Each worksheet's current records are exported once per period date of its report model, or once for a visualization report model. A worksheet UUID that isn't in its report model is logged as a warning and skipped. A report model UUID that doesn't exist fails the sync. A report model also selected by `report_model_names` is only exported from its stored outputs. |
+| `report_model_from_period_date` | Only export periods on or after this date (`YYYY-MM-DD`), for both options. If empty, every period is exported. |
+| `report_model_unlocked_only` | Only export stored outputs whose period is not locked. Applies to `report_model_names` only. Defaults to `false`. |
+
+If neither `report_model_names` nor `report_models` is set, no report models are exported.
 
 If there are more endpoints you'd like Airbyte to support, please [create an issue.](https://github.com/airbytehq/airbyte/issues/new/choose)
 
@@ -72,6 +75,7 @@ If there are more endpoints you'd like Airbyte to support, please [create an iss
 
 | Version | Date       | Pull Request                                       | Subject                                              |
 | :------ | :--------- | :------------------------------------------------- | :--------------------------------------------------- |
+| 0.8.0   | 2026-12-16 | [#TBD](https://github.com/canonical/airbyte/pulls) | Add the `report_models` option to export chosen report model worksheets by report model UUID and worksheet UUID, with the report model records export endpoint, including visualization report models |
 | 0.7.0   | 2026-12-08 | [#122](https://github.com/canonical/airbyte/pull/122) | Add report model worksheet records export stream, with options to choose which report models and periods are exported |
 | 0.6.0   | 2026-11-24 | [#114](https://github.com/canonical/airbyte/pull/114) | Add export streams for data worksheet and transformation worksheet records |
 | 0.1.0   | 2026-02-06 | [#47](https://github.com/airbytehq/airbyte/pull/#) | Initial release of CaptivateIQ connector for Airbyte |

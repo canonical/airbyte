@@ -158,9 +158,16 @@ definitions:
             additionalProperties: true
         additionalProperties: true
 
-  # Lists report model outputs (one per report model and period), then exports
-  # each output's worksheets. `reprocess` is not sent, so syncs never trigger a
-  # recalculation in CaptivateIQ.
+  # Report model worksheets are exported two ways, into one stream:
+  # - `report_model_names`: the stored outputs (one per report model and period)
+  #   of these report models are listed, and every worksheet of each output is
+  #   exported with the export-worksheet endpoint. `reprocess` is not sent, so
+  #   syncs never trigger a recalculation in CaptivateIQ.
+  # - `report_models`: each configured report model is read, and each
+  #   configured worksheet is exported with the records export endpoint, once
+  #   per period date (once in all for visualization report models, which have
+  #   no periods). This works for worksheets that are in no stored output.
+  # Each partition carries the URL and body of its export (see components.py).
   report_model_export:
     # Internal parent stream: not listed under `streams`, so it is not synced.
     output_worksheets:
@@ -184,6 +191,40 @@ definitions:
           extractor:
             type: CustomRecordExtractor
             class_name: source_declarative_manifest.components.ReportModelOutputWorksheetsExtractor
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          type: object
+          properties:
+            partition:
+              type: object
+    # Internal parent stream: not listed under `streams`, so it is not synced.
+    records_export_worksheets:
+      type: DeclarativeStream
+      name: report-model-records-export-worksheets
+      primary_key: []
+      retriever:
+        type: SimpleRetriever
+        requester:
+          type: HttpRequester
+          url: https://api.captivateiq.com/ciq/v1/report-models/{{ stream_partition['report_model_uuid'] }}/
+          http_method: GET
+          authenticator:
+            $ref: "#/definitions/linked/HttpRequester/authenticator"
+          error_handler:
+            $ref: "#/definitions/linked/HttpRequester/error_handler"
+        partition_router:
+          type: ListPartitionRouter
+          cursor_field: report_model_uuid
+          # Each configured report model once, however many of its worksheets are configured.
+          values: >-
+            {{ (config.get('report_models') or []) | map(attribute='report_model_uuid')
+            | map('trim') | map('lower') | unique | list }}
+        record_selector:
+          type: RecordSelector
+          extractor:
+            type: CustomRecordExtractor
+            class_name: source_declarative_manifest.components.ReportModelRecordsExportPartitionsExtractor
       schema_loader:
         type: InlineSchemaLoader
         schema:
@@ -3294,12 +3335,9 @@ streams:
       $ref: "#/definitions/worksheet_export/AsyncRetriever"
       creation_requester:
         type: HttpRequester
-        url: https://api.captivateiq.com/ciq/v1/report-models/export-worksheet/
+        url: "{{ stream_partition['output']['export_url'] }}"
         http_method: POST
-        request_body_json:
-          report_model_uuid: "{{ stream_partition['output']['report_model_id'] }}"
-          worksheet_uuid: "{{ stream_partition['output']['worksheet_id'] }}"
-          period_date: "{{ stream_partition['output']['period_date'] }}"
+        request_body_json: "{{ stream_partition['output']['export_body'] }}"
         authenticator:
           $ref: "#/definitions/linked/HttpRequester/authenticator"
         error_handler:
@@ -3312,11 +3350,21 @@ streams:
               $ref: "#/definitions/report_model_export/output_worksheets"
             parent_key: partition
             partition_field: output
+          - type: ParentStreamConfig
+            stream:
+              $ref: "#/definitions/report_model_export/records_export_worksheets"
+            parent_key: partition
+            partition_field: output
     transformations:
       - type: CustomTransformation
         class_name: source_declarative_manifest.components.NestRecordUnderData
       - type: AddFields
         fields:
+          - type: AddedFieldDefinition
+            path:
+              - export_type
+            value: "{{ stream_partition['output']['export_type'] }}"
+            value_type: string
           - type: AddedFieldDefinition
             path:
               - report_model_id
@@ -3331,7 +3379,6 @@ streams:
             path:
               - period_date
             value: "{{ stream_partition['output']['period_date'] }}"
-            value_type: string
           - type: AddedFieldDefinition
             path:
               - is_locked
@@ -3352,6 +3399,11 @@ streams:
         type: object
         $schema: http://json-schema.org/schema#
         properties:
+          export_type:
+            type: string
+            enum:
+              - report_output
+              - report_model_records
           report_model_id:
             type: string
           report_model_name:
@@ -3359,7 +3411,9 @@ streams:
               - string
               - "null"
           period_date:
-            type: string
+            type:
+              - string
+              - "null"
             format: date
           is_locked:
             type:
@@ -3402,14 +3456,47 @@ spec:
         title: Report Model Names
         description: >-
           Names of the report models to export, exactly as shown in CaptivateIQ.
-          Report models not listed here are not exported. If the list is empty,
-          no report models are exported.
+          Every worksheet of the stored outputs of these report models is
+          exported, one output per period. To export only some worksheets of a
+          report model, or worksheets that are in no stored output, use Report
+          Models instead. If both lists are empty, no report models are exported.
         items:
           type: string
         default: []
+      report_models:
+        type: array
+        order: 3
+        title: Report Models
+        description: >-
+          Worksheets to export, each given by the UUID of its report model and
+          the UUID of the worksheet. Add one entry per worksheet. Both UUIDs are
+          listed by the report-models stream: `id`, and `id` under `worksheets`.
+          The report model's current records are exported, once per period date
+          of the report model, or once for a visualization report model. Report
+          models also selected by Report Model Names are exported from their
+          stored outputs instead.
+        items:
+          type: object
+          required:
+            - report_model_uuid
+            - worksheet_uuid
+          properties:
+            report_model_uuid:
+              type: string
+              order: 0
+              title: Report Model UUID
+              pattern: ^\s*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\s*$
+              pattern_descriptor: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+            worksheet_uuid:
+              type: string
+              order: 1
+              title: Worksheet UUID
+              pattern: ^\s*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\s*$
+              pattern_descriptor: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+        default: []
       report_model_from_period_date:
         type: string
-        order: 3
+        order: 4
         title: Report Model From Period Date
         description: >-
           Only export report model outputs with a period date on or after this
@@ -3418,11 +3505,12 @@ spec:
         pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}$
       report_model_unlocked_only:
         type: boolean
-        order: 4
+        order: 5
         title: Report Model Unlocked Periods Only
         description: >-
           Only export report model outputs whose period is not locked in
-          CaptivateIQ.
+          CaptivateIQ. Applies to Report Model Names only: lock state isn't
+          known for the worksheets of Report Models.
         default: false
     additionalProperties: true
 
