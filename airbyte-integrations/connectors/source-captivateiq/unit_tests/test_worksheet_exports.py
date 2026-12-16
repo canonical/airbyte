@@ -397,7 +397,9 @@ def _export_report_models(config: Dict[str, Any]):
             ((r.path + ("?" + r.query if r.query else ""), r.json()) for r in m.request_history if r.method == "POST"),
             key=lambda e: (e[0], json.dumps(e[1], sort_keys=True)),
         )
-        models_read = sorted(r.path.rstrip("/").split("/")[-1] for r in m.request_history if re.search(r"/report-models/[0-9a-f-]{36}/$", r.path))
+        models_read = sorted(
+            r.path.rstrip("/").split("/")[-1] for r in m.request_history if re.search(r"/report-models/[0-9a-f-]{36}/$", r.path)
+        )
         return exports, models_read, output
 
 
@@ -486,7 +488,9 @@ def test_worksheet_not_in_report_model_is_logged_and_skipped() -> None:
     )
     assert not output.errors, output.errors
     assert exports == [(_records_export(RM_ROLLUP), {"worksheet_uuid": WS_PAYOUT})]
-    assert _warnings(output) == [f"Report model Opp-Level Roll-up of Payouts ({RM_ROLLUP}) has no worksheet {WS_COST}, so it is not exported."]
+    assert _warnings(output) == [
+        f"Report model Opp-Level Roll-up of Payouts ({RM_ROLLUP}) has no worksheet {WS_COST}, so it is not exported."
+    ]
 
 
 def test_unknown_report_model_fails_the_sync() -> None:
