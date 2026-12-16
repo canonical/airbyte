@@ -499,7 +499,7 @@ def test_unknown_report_model_fails_the_sync() -> None:
     assert not output.records
 
 
-def test_report_model_selected_by_name_is_exported_from_stored_outputs_only() -> None:
+def test_report_model_selected_both_ways_is_exported_both_ways() -> None:
     exports, _, output = _export_report_models(
         {
             "report_model_names": ["IFRS"],
@@ -510,11 +510,15 @@ def test_report_model_selected_by_name_is_exported_from_stored_outputs_only() ->
         }
     )
     assert not output.errors, output.errors
+    # The configured worksheet is exported even though it is in no stored output.
     assert exports == [
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2025-06-30"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2025-12-31"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2026-03-31"}),
         (_records_export(RM_ROLLUP), {"worksheet_uuid": WS_PAYOUT}),
         ("/ciq/v1/report-models/export-worksheet/", {"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST, "period_date": "2025-12-31"}),
     ]
-    assert sorted(r.record.data["export_type"] for r in output.records) == ["report_model_records", "report_output"]
+    assert sorted(r.record.data["export_type"] for r in output.records) == ["report_model_records"] * 4 + ["report_output"]
 
 
 def test_nothing_configured_is_logged() -> None:

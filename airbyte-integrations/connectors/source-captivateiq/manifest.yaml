@@ -3472,9 +3472,9 @@ spec:
           the UUID of the worksheet. Add one entry per worksheet. Both UUIDs are
           listed by the report-models stream: `id`, and `id` under `worksheets`.
           The report model's current records are exported, once per period date
-          of the report model, or once for a visualization report model. Report
-          models also selected by Report Model Names are exported from their
-          stored outputs instead.
+          of the report model, or once for a visualization report model. This
+          applies even if the report model is also in Report Model Names; the
+          two exports are told apart by `export_type`.
         items:
           type: object
           required:

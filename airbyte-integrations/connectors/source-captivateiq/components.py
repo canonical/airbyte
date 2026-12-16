@@ -4,7 +4,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, MutableMapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional
 
 import requests
 
@@ -97,60 +97,58 @@ class ReportModelRecordsExportPartitionsExtractor(RecordExtractor):
     partition per worksheet of `report_models` and period, exported with the
     report model records export endpoint.
 
-    That endpoint exports the report model's current records, so it works for
-    worksheets that are in no stored output, and for visualization report
-    models, which have no periods: they get one partition with no period date.
-    Time series report models get one partition per period date, from
-    `report_model_from_period_date` on if it is set. Lock state isn't known
-    here, so `report_model_unlocked_only` doesn't apply.
-
-    A report model also selected by `report_model_names` is skipped, because
-    every worksheet of it is already exported from its stored outputs.
+    Visualization report models have no periods, so they get one partition with
+    no period date. `report_model_unlocked_only` doesn't apply, as lock state
+    isn't known here.
     """
 
     config: Config
 
     def extract_records(self, response: requests.Response) -> Iterable[MutableMapping[Any, Any]]:
         report_model = response.json()
-        report_model_id = report_model["id"]
-        name = report_model.get("name")
-        if name in set(self.config.get("report_model_names") or []):
-            logger.info(
-                f"Report model {name} ({report_model_id}) is selected by name, so its configured worksheets "
-                "are exported from its stored outputs with every other worksheet."
-            )
-            return
+        periods = self._periods(report_model)
+        for worksheet in self._configured_worksheets(report_model):
+            for period_date in periods:
+                yield self._partition(report_model, worksheet, period_date)
 
-        worksheets = {worksheet["id"].lower(): worksheet for worksheet in report_model.get("worksheets") or []}
+    def _periods(self, report_model: Mapping[str, Any]) -> List[Optional[str]]:
         if report_model.get("type") == "visualization":
-            periods: List[Optional[str]] = [None]
-        else:
-            from_period_date = self.config.get("report_model_from_period_date")
-            dates = sorted(period["date"] for period in report_model.get("period_dates") or [] if period.get("date"))
-            periods = [date for date in dates if not from_period_date or date >= from_period_date]
+            return [None]
+        from_period_date = self.config.get("report_model_from_period_date")
+        dates = sorted(period["date"] for period in report_model.get("period_dates") or [] if period.get("date"))
+        return [date for date in dates if not from_period_date or date >= from_period_date]
 
+    def _configured_worksheets(self, report_model: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
+        report_model_id = report_model["id"]
+        worksheets = {worksheet["id"].lower(): worksheet for worksheet in report_model.get("worksheets") or []}
         for worksheet_id in configured_worksheets(self.config).get(report_model_id.lower(), []):
             worksheet = worksheets.get(worksheet_id)
             if worksheet is None:
-                logger.warning(f"Report model {name} ({report_model_id}) has no worksheet {worksheet_id}, so it is not exported.")
+                logger.warning(
+                    f"Report model {report_model.get('name')} ({report_model_id}) has no worksheet {worksheet_id}, so it is not exported."
+                )
                 continue
-            for period_date in periods:
-                export_body = {"worksheet_uuid": worksheet["id"]}
-                if period_date:
-                    export_body["period_date"] = period_date
-                yield {
-                    "partition": {
-                        "export_type": "report_model_records",
-                        "export_url": f"{API}/report-models/{report_model_id}/records/export/?export_format=csv",
-                        "export_body": export_body,
-                        "report_model_id": report_model_id,
-                        "report_model_name": name,
-                        "period_date": period_date,
-                        "is_locked": None,
-                        "worksheet_id": worksheet["id"],
-                        "worksheet_name": worksheet.get("name"),
-                    }
-                }
+            yield worksheet
+
+    @staticmethod
+    def _partition(report_model: Mapping[str, Any], worksheet: Mapping[str, Any], period_date: Optional[str]) -> MutableMapping[str, Any]:
+        report_model_id = report_model["id"]
+        export_body = {"worksheet_uuid": worksheet["id"]}
+        if period_date:
+            export_body["period_date"] = period_date
+        return {
+            "partition": {
+                "export_type": "report_model_records",
+                "export_url": f"{API}/report-models/{report_model_id}/records/export/?export_format=csv",
+                "export_body": export_body,
+                "report_model_id": report_model_id,
+                "report_model_name": report_model.get("name"),
+                "period_date": period_date,
+                "is_locked": None,
+                "worksheet_id": worksheet["id"],
+                "worksheet_name": worksheet.get("name"),
+            }
+        }
 
 
 @dataclass
