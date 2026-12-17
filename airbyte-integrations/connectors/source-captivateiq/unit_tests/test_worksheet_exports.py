@@ -6,9 +6,12 @@ They run the real manifest against mocked HTTP responses for the whole
 asynchronous flow: create the export job, poll it, download the CSV file.
 """
 
+import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
+import jsonschema
 import pytest
 import requests_mock
 import yaml
@@ -169,6 +172,7 @@ def test_report_model_export_exports_each_worksheet_of_each_output() -> None:
         assert records == [
             {
                 "data": {"Plan Name": "plan-ws-a", "Amount": "1"},
+                "export_type": "report_output",
                 "report_model_id": "rm-1",
                 "report_model_name": "IFRS",
                 "period_date": "2025-12-31",
@@ -178,6 +182,7 @@ def test_report_model_export_exports_each_worksheet_of_each_output() -> None:
             },
             {
                 "data": {"Plan Name": "plan-ws-b", "Amount": "1"},
+                "export_type": "report_output",
                 "report_model_id": "rm-1",
                 "report_model_name": "IFRS",
                 "period_date": "2025-12-31",
@@ -303,3 +308,239 @@ def test_report_model_outputs_are_read_across_pages() -> None:
         assert exported == ["ws-ifrs-2025", "ws-mbo-2025"]
         warnings = [log.log.message for log in output.logs if "No report model output matches" in log.log.message]
         assert warnings == ["No report model output matches these configured names: ['Renamed Model']"]
+
+
+# Report models configured by report model UUID and worksheet UUID (`report_models`),
+# exported with the report model records export endpoint.
+# Config values are checked against the spec before a read, so these are real UUIDs.
+RM_IFRS = "aaaaaaaa-0000-4000-8000-000000000001"
+RM_ROLLUP = "bbbbbbbb-0000-4000-8000-000000000002"
+WS_COST = "aaaaaaaa-1111-4000-8000-000000000001"
+WS_COST_Y1 = "aaaaaaaa-1111-4000-8000-000000000002"
+WS_PAYOUT = "bbbbbbbb-1111-4000-8000-000000000001"
+UNKNOWN_UUID = "cccccccc-0000-4000-8000-000000000003"
+
+REPORT_MODELS = {
+    RM_IFRS: {
+        "object": "report_model",
+        "id": RM_IFRS,
+        "name": "IFRS",
+        "type": "time_series",
+        "worksheets": [
+            {"object": "worksheet", "id": WS_COST, "name": "1. Cost Listing", "type": "x", "is_hidden": False, "columns": []},
+            {"object": "worksheet", "id": WS_COST_Y1, "name": "Cost Listing Y-1", "type": "x", "is_hidden": False, "columns": []},
+        ],
+        # Not in date order, to check that periods are exported in order.
+        "period_dates": [
+            {"object": "period_date", "id": "p-3", "date": "2026-03-31"},
+            {"object": "period_date", "id": "p-1", "date": "2025-06-30"},
+            {"object": "period_date", "id": "p-2", "date": "2025-12-31"},
+        ],
+    },
+    RM_ROLLUP: {
+        "object": "report_model",
+        "id": RM_ROLLUP,
+        "name": "Opp-Level Roll-up of Payouts",
+        "type": "visualization",
+        "worksheets": [
+            {"object": "worksheet", "id": WS_PAYOUT, "name": "Incremental Payout - Total", "type": "x", "is_hidden": False, "columns": []}
+        ],
+        "period_dates": [],
+    },
+}
+
+# Stored outputs, listed for `report_model_names`. The IFRS output doesn't have
+# "Cost Listing Y-1", like a worksheet added after the output was generated.
+STORED_OUTPUTS = [
+    {
+        "id": "out-ifrs-2025-12",
+        "report_model_id": RM_IFRS,
+        "report_model_name": "IFRS",
+        "period_date": "2025-12-31",
+        "is_locked": True,
+        "worksheets": [{"id": WS_COST, "name": "1. Cost Listing"}],
+    }
+]
+
+
+def _export_report_models(config: Dict[str, Any]):
+    """Runs the report model stream and returns the sorted (export path, body) of
+    every export requested, the report models read, and the output."""
+    with requests_mock.Mocker() as m:
+        m.get(f"{API}/report-models/exports", json={"object": "list", "data": {"object": "list", "data": STORED_OUTPUTS}})
+
+        def report_model(request, context):
+            report_model_id = request.path.rstrip("/").split("/")[-1]
+            if report_model_id not in REPORT_MODELS:
+                context.status_code = 404
+                return {"detail": "Not found."}
+            return REPORT_MODELS[report_model_id]
+
+        def create_job(request, context):
+            context.status_code = 202
+            body = request.json()
+            job_id = f"job-{body['worksheet_uuid']}-{body.get('period_date', 'none')}"
+            return {"object": "job", "id": job_id, "status": "PENDING", "details": {}}
+
+        def job(request, context):
+            job_id = request.path.rstrip("/").split("/")[-1]
+            url = f"https://ciq-captivateiq-prd-app-downloads.s3.amazonaws.com/{job_id}.csv?Signature=sig"
+            return {"id": job_id, "status": "SUCCESS", "details": {"download_url": url}}
+
+        m.get(re.compile(rf"{API}/report-models/[0-9a-f-]{{36}}/$"), json=report_model)
+        m.post(re.compile(rf"{API}/report-models/"), json=create_job)
+        m.get(re.compile(f"{API}/jobs/"), json=job)
+        m.get(re.compile(r"https://ciq-captivateiq-prd-app-downloads\.s3\.amazonaws\.com/"), text="Amount\n1\n")
+
+        output = _read("report-model-worksheet-records-export", {**CONFIG, **config})
+        exports = sorted(
+            ((r.path + ("?" + r.query if r.query else ""), r.json()) for r in m.request_history if r.method == "POST"),
+            key=lambda e: (e[0], json.dumps(e[1], sort_keys=True)),
+        )
+        models_read = sorted(
+            r.path.rstrip("/").split("/")[-1] for r in m.request_history if re.search(r"/report-models/[0-9a-f-]{36}/$", r.path)
+        )
+        return exports, models_read, output
+
+
+def _records_export(report_model_id: str) -> str:
+    return f"/ciq/v1/report-models/{report_model_id}/records/export/?export_format=csv"
+
+
+def _warnings(output) -> List[str]:
+    return [log.log.message for log in output.logs if log.log.level.name == "WARN"]
+
+
+def test_time_series_report_model_worksheet_is_exported_for_every_period() -> None:
+    exports, models_read, output = _export_report_models(
+        # A worksheet that is in no stored output is exported too.
+        {"report_models": [{"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST_Y1}]}
+    )
+    assert not output.errors, output.errors
+    assert models_read == [RM_IFRS]
+    assert exports == [
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2025-06-30"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2025-12-31"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2026-03-31"}),
+    ]
+    assert sorted((r.record.data["period_date"] for r in output.records)) == ["2025-06-30", "2025-12-31", "2026-03-31"]
+
+
+def test_visualization_report_model_worksheet_is_exported_once_without_period() -> None:
+    exports, _, output = _export_report_models({"report_models": [{"report_model_uuid": RM_ROLLUP, "worksheet_uuid": WS_PAYOUT}]})
+    assert not output.errors, output.errors
+    assert exports == [(_records_export(RM_ROLLUP), {"worksheet_uuid": WS_PAYOUT})]
+    assert [r.record.data for r in output.records] == [
+        {
+            "data": {"Amount": "1"},
+            "export_type": "report_model_records",
+            "report_model_id": RM_ROLLUP,
+            "report_model_name": "Opp-Level Roll-up of Payouts",
+            # No period and no lock state: AddFields leaves out fields whose value is None.
+            "worksheet_id": WS_PAYOUT,
+            "worksheet_name": "Incremental Payout - Total",
+        }
+    ]
+
+
+def test_from_period_date_applies_and_unlocked_only_does_not() -> None:
+    exports, _, output = _export_report_models(
+        {
+            "report_models": [{"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST}],
+            "report_model_from_period_date": "2025-12-31",
+            "report_model_unlocked_only": True,
+        }
+    )
+    assert not output.errors, output.errors
+    assert [body["period_date"] for _, body in exports] == ["2025-12-31", "2026-03-31"]
+
+
+def test_each_report_model_is_read_once() -> None:
+    exports, models_read, output = _export_report_models(
+        {
+            "report_models": [
+                {"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST},
+                # Same report model and worksheet in another case and with spaces: one export.
+                {"report_model_uuid": f" {RM_IFRS.upper()} ", "worksheet_uuid": WS_COST.upper()},
+                {"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST_Y1},
+                {"report_model_uuid": RM_ROLLUP, "worksheet_uuid": WS_PAYOUT},
+            ],
+            "report_model_from_period_date": "2026-01-01",
+        }
+    )
+    assert not output.errors, output.errors
+    assert models_read == [RM_IFRS, RM_ROLLUP]
+    assert exports == [
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST, "period_date": "2026-03-31"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2026-03-31"}),
+        (_records_export(RM_ROLLUP), {"worksheet_uuid": WS_PAYOUT}),
+    ]
+
+
+def test_worksheet_not_in_report_model_is_logged_and_skipped() -> None:
+    exports, _, output = _export_report_models(
+        {
+            "report_models": [
+                {"report_model_uuid": RM_ROLLUP, "worksheet_uuid": WS_PAYOUT},
+                {"report_model_uuid": RM_ROLLUP, "worksheet_uuid": WS_COST},
+            ]
+        }
+    )
+    assert not output.errors, output.errors
+    assert exports == [(_records_export(RM_ROLLUP), {"worksheet_uuid": WS_PAYOUT})]
+    assert _warnings(output) == [
+        f"Report model Opp-Level Roll-up of Payouts ({RM_ROLLUP}) has no worksheet {WS_COST}, so it is not exported."
+    ]
+
+
+def test_unknown_report_model_fails_the_sync() -> None:
+    _, _, output = _export_report_models({"report_models": [{"report_model_uuid": UNKNOWN_UUID, "worksheet_uuid": WS_COST}]})
+    assert output.errors
+    assert not output.records
+
+
+def test_report_model_selected_both_ways_is_exported_both_ways() -> None:
+    exports, _, output = _export_report_models(
+        {
+            "report_model_names": ["IFRS"],
+            "report_models": [
+                {"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST_Y1},
+                {"report_model_uuid": RM_ROLLUP, "worksheet_uuid": WS_PAYOUT},
+            ],
+        }
+    )
+    assert not output.errors, output.errors
+    # The configured worksheet is exported even though it is in no stored output.
+    assert exports == [
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2025-06-30"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2025-12-31"}),
+        (_records_export(RM_IFRS), {"worksheet_uuid": WS_COST_Y1, "period_date": "2026-03-31"}),
+        (_records_export(RM_ROLLUP), {"worksheet_uuid": WS_PAYOUT}),
+        ("/ciq/v1/report-models/export-worksheet/", {"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST, "period_date": "2025-12-31"}),
+    ]
+    assert sorted(r.record.data["export_type"] for r in output.records) == ["report_model_records"] * 4 + ["report_output"]
+
+
+def test_nothing_configured_is_logged() -> None:
+    exports, models_read, output = _export_report_models({})
+    assert exports == [] and models_read == []
+    assert _warnings(output) == ["No report model names or report models are configured, so no report models are exported."]
+
+
+@pytest.mark.parametrize(
+    "entry, valid",
+    [
+        pytest.param({"report_model_uuid": RM_IFRS, "worksheet_uuid": WS_COST}, True, id="uuids"),
+        pytest.param({"report_model_uuid": RM_IFRS.upper(), "worksheet_uuid": f" {WS_COST} "}, True, id="upper case and spaces"),
+        pytest.param({"report_model_uuid": "IFRS", "worksheet_uuid": WS_COST}, False, id="a name instead of a uuid"),
+        pytest.param({"report_model_uuid": RM_IFRS}, False, id="worksheet missing"),
+    ],
+)
+def test_report_models_spec_validation(entry: Dict[str, Any], valid: bool) -> None:
+    schema = MANIFEST["spec"]["connection_specification"]
+    config = {**CONFIG, "report_models": [entry]}
+    if valid:
+        jsonschema.validate(config, schema)
+    else:
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(config, schema)
