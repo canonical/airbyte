@@ -1,0 +1,37 @@
+# See [Connector Acceptance Tests](https://docs.airbyte.com/connector-development/testing-connectors/connector-acceptance-tests-reference)
+# for more information about how to configure these tests.
+# The source needs no credentials: copy integration_tests/sample_config.json to
+# secrets/config.json and set your contact address before running.
+connector_image: airbyte/source-wikidata:dev
+acceptance_tests:
+  spec:
+    tests:
+      - spec_path: "integration_tests/spec.json"
+        # Canonical-only connector: no Docker Hub image to diff the spec against.
+        backward_compatibility_tests_config:
+          disable_for_version: "0.1.0"
+  connection:
+    tests:
+      - config_path: "secrets/config.json"
+        status: "succeed"
+      - config_path: "integration_tests/invalid_config.json"
+        status: "failed"
+  discovery:
+    tests:
+      - config_path: "secrets/config.json"
+        backward_compatibility_tests_config:
+          disable_for_version: "0.1.0"
+  basic_read:
+    tests:
+      - config_path: "secrets/config.json"
+        # Public data changes every minute, so no expected_records; the hospital
+        # type (~12k entities) keeps the run short.
+        configured_catalog_path: "integration_tests/configured_catalog.json"
+        empty_streams: []
+        expect_trace_message_on_failure: false
+  incremental:
+    bypass_reason: "All streams are full refresh: WDQS has no reliable modified-since filter."
+  full_refresh:
+    # This test expects two consecutive reads to return identical records. WDQS
+    # serves live data from several replicas, so the result changes between reads.
+    bypass_reason: "Live public data: consecutive reads are not identical."

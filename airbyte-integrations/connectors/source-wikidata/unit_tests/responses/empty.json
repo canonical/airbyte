@@ -1,0 +1,17 @@
+{
+ "head": {
+  "vars": [
+   "wikidata_qid",
+   "label_en",
+   "country_qids",
+   "country_labels_en",
+   "websites",
+   "enwiki_url",
+   "inception_date",
+   "dissolved_date"
+  ]
+ },
+ "results": {
+  "bindings": []
+ }
+}

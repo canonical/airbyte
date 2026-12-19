@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Wikidata source</title>
+  <g transform="translate(14 28)">
+    <rect x="0" y="0" width="8" height="72" fill="#990000"/>
+    <rect x="14" y="0" width="24" height="72" fill="#990000"/>
+    <rect x="44" y="0" width="24" height="72" fill="#339966"/>
+    <rect x="74" y="0" width="8" height="72" fill="#006699"/>
+    <rect x="88" y="0" width="12" height="72" fill="#006699"/>
+  </g>
+</svg>

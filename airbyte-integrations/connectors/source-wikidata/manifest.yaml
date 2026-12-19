@@ -1,0 +1,804 @@
+version: 7.21.1
+
+type: DeclarativeSource
+
+description: >-
+  Wikidata source connector. Runs SPARQL queries against the Wikidata Query
+  Service (WDQS v2, QLever backend) and emits raw public facts (CC0) about
+  universities and organizations. No authentication is required.
+
+check:
+  type: CheckStream
+  stream_names:
+    - universities
+
+# WDQS slows down every query when one client runs many at once, and heavy
+# partitions then cross the 60 s limit. Keep parallel requests low.
+concurrency_level:
+  type: ConcurrencyLevel
+  default_concurrency: "{{ config.get('num_workers') or 2 }}"
+  max_concurrency: 4
+
+# Paging
+# ------
+# WDQS updates live, so LIMIT/OFFSET over a result set duplicates or skips rows
+# when Wikidata is edited between two page requests. Every stream therefore
+# pages by entity: each request selects the next `page_size` entities whose IRI
+# sorts after the last one seen, and fetches all of their facts in the same
+# query, so an entity is always read whole.
+#
+# - universities: GROUP BY returns exactly one row per entity, so the last
+#   row's IRI is the next cursor.
+# - organization streams and university_lifecycle_dates: facts must be an inner join (OPTIONAL or UNION
+#   against the batch makes QLever pick a plan that is 10-50x slower and hits
+#   the 60 s limit). Each response therefore also carries one summary row,
+#   from its own subquery, with the batch's highest IRI (`batch_max`) and size
+#   (`batch_size`). The paginator reads that row; record filters drop it.
+
+definitions:
+  requester:
+    type: HttpRequester
+    url: "{{ config.get('endpoint_url') or 'https://query-next.wikidata.org/sparql' }}"
+    http_method: GET
+    request_headers:
+      Accept: application/sparql-results+json
+      # Wikimedia User-Agent policy: client name/version plus contact.
+      User-Agent: "canonical-airbyte-source-wikidata/0.1.0 ({{ config['contact'] }})"
+    error_handler:
+      type: DefaultErrorHandler
+      max_retries: 5
+      backoff_strategies:
+        - type: WaitTimeFromHeader
+          header: Retry-After
+        - type: ExponentialBackoffStrategy
+          factor: 5
+      response_filters:
+        - type: HttpResponseFilter
+          action: FAIL
+          failure_type: config_error
+          http_codes:
+            - 400
+          error_message: >-
+            Wikidata rejected the SPARQL query (HTTP 400). Check that the
+            configured organization types, properties and languages are valid
+            Wikidata IDs and language codes.
+        - type: HttpResponseFilter
+          action: RATE_LIMITED
+          http_codes:
+            - 429
+        - type: HttpResponseFilter
+          action: RETRY
+          http_codes:
+            - 500
+            - 502
+            - 503
+            - 504
+
+  extractor:
+    type: CustomRecordExtractor
+    class_name: components.SparqlBindingsExtractor
+
+  paginator:
+    type: DefaultPaginator
+    pagination_strategy:
+      type: CursorPagination
+      # Raw IRI of the last entity in the batch, e.g. http://www.wikidata.org/entity/Q42.
+      cursor_value: "{{ response['results']['bindings'][-1]['wikidata_qid']['value'] }}"
+      stop_condition: >-
+        {{ (response['results']['bindings'] | map(attribute='wikidata_qid')
+        | map(attribute='value') | unique | list | length)
+        < ((config.get('page_size') or 2500) | int) }}
+
+  # Organization streams: each response carries one summary row with the
+  # batch's highest entity IRI and its size (see "Paging" above).
+  batch_summary_paginator:
+    type: DefaultPaginator
+    pagination_strategy:
+      type: CursorPagination
+      cursor_value: >-
+        {{ (response['results']['bindings'] | selectattr('batch_max', 'defined')
+        | first)['batch_max']['value'] }}
+      stop_condition: >-
+        {{ ((response['results']['bindings'] | selectattr('batch_size', 'defined')
+        | first)['batch_size']['value'] | int)
+        < ((config.get('page_size') or 2500) | int) }}
+
+  # Fallbacks repeat the spec defaults: the CDK does not apply spec defaults,
+  # and an empty list would silently produce no partitions.
+  type_router:
+    type: ListPartitionRouter
+    cursor_field: organization_type
+    values: "{{ config.get('organization_types') or ['Q4830453', 'Q783794', 'Q43229', 'Q3918', 'Q327333', 'Q16917', 'Q163740'] }}"
+
+  claim_property_router:
+    type: ListPartitionRouter
+    cursor_field: property_id
+    values: "{{ config.get('claim_properties') or ['P17', 'P159', 'P31', 'P452', 'P1454', 'P414', 'P571', 'P749', 'P355', 'P127', 'P1278', 'P5531', 'P946', 'P249', 'P2622', 'P1320', 'P4264', 'P6782'] }}"
+
+  quantity_property_router:
+    type: ListPartitionRouter
+    cursor_field: property_id
+    values: "{{ config.get('quantity_properties') or ['P2139', 'P1128'] }}"
+
+  add_direct_type:
+    type: AddFields
+    fields:
+      - path:
+          - direct_type_qid
+        value: "{{ stream_partition['organization_type'] }}"
+
+  add_property_id:
+    type: AddFields
+    fields:
+      - path:
+          - property_id
+        value: "{{ stream_partition['property_id'] }}"
+
+  # Single surrogate key for the organization streams: md5 of the natural key
+  # parts joined with "|" (missing parts become ""). Stable across syncs for
+  # the same fact. Runs after add_direct_type, so direct_type_qid is set.
+  unique_id_organization_websites:
+    type: AddFields
+    fields:
+      - path:
+          - airbyte_unique_id
+        value: "{{ ((record.get('wikidata_qid') or '') ~ '|' ~ (record.get('direct_type_qid') or '') ~ '|' ~ (record.get('website') or '')) | hash('md5') }}"
+        # md5 hex can look like a number (e.g. 959…417e66…); keep it a string.
+        value_type: string
+
+  unique_id_organization_names:
+    type: AddFields
+    fields:
+      - path:
+          - airbyte_unique_id
+        value: "{{ ((record.get('wikidata_qid') or '') ~ '|' ~ (record.get('direct_type_qid') or '') ~ '|' ~ (record.get('name_kind') or '') ~ '|' ~ (record.get('language') or '') ~ '|' ~ (record.get('value') or '')) | hash('md5') }}"
+        # md5 hex can look like a number (e.g. 959…417e66…); keep it a string.
+        value_type: string
+
+  unique_id_organization_claims:
+    type: AddFields
+    fields:
+      - path:
+          - airbyte_unique_id
+        value: "{{ ((record.get('statement_id') or '') ~ '|' ~ (record.get('direct_type_qid') or '')) | hash('md5') }}"
+        # md5 hex can look like a number (e.g. 959…417e66…); keep it a string.
+        value_type: string
+
+  unique_id_organization_quantities:
+    type: AddFields
+    fields:
+      - path:
+          - airbyte_unique_id
+        value: "{{ ((record.get('statement_id') or '') ~ '|' ~ (record.get('direct_type_qid') or '')) | hash('md5') }}"
+        # md5 hex can look like a number (e.g. 959…417e66…); keep it a string.
+        value_type: string
+
+  streams:
+    universities:
+      type: DeclarativeStream
+      name: universities
+      primary_key:
+        - wikidata_qid
+      retriever:
+        type: SimpleRetriever
+        requester:
+          $ref: "#/definitions/requester"
+          request_parameters:
+            timeout: 60s
+            query: |
+              SELECT ?wikidata_qid
+                (SAMPLE(?label) AS ?label_en)
+                (GROUP_CONCAT(DISTINCT STRAFTER(STR(?country), "http://www.wikidata.org/entity/"); SEPARATOR=";") AS ?country_qids)
+                (GROUP_CONCAT(DISTINCT ?countryLabel; SEPARATOR=";") AS ?country_labels_en)
+                (GROUP_CONCAT(DISTINCT STR(?website); SEPARATOR=" ") AS ?websites)
+                (SAMPLE(?enwiki) AS ?enwiki_url)
+                (MIN(?inception) AS ?inception_date)
+                (MIN(?dissolved) AS ?dissolved_date)
+              WHERE {
+                {
+                  SELECT DISTINCT ?wikidata_qid WHERE {
+                    ?wikidata_qid wdt:P31/wdt:P279* wd:Q3918 .
+                    {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                  }
+                  ORDER BY STR(?wikidata_qid)
+                  LIMIT {{ config.get('page_size') or 2500 }}
+                }
+                OPTIONAL { ?wikidata_qid rdfs:label ?label . FILTER(LANG(?label) = "en") }
+                OPTIONAL {
+                  ?wikidata_qid wdt:P17 ?country .
+                  FILTER(STRSTARTS(STR(?country), "http://www.wikidata.org/entity/Q"))
+                  OPTIONAL { ?country rdfs:label ?countryLabel . FILTER(LANG(?countryLabel) = "en") }
+                }
+                OPTIONAL {
+                  ?wikidata_qid wdt:P856 ?website .
+                  FILTER(!STRSTARTS(STR(?website), "http://www.wikidata.org/.well-known/genid/"))
+                }
+                OPTIONAL { ?enwiki schema:about ?wikidata_qid ; schema:isPartOf <https://en.wikipedia.org/> }
+                OPTIONAL { ?wikidata_qid wdt:P571 ?inception . FILTER(isLiteral(?inception)) }
+                OPTIONAL { ?wikidata_qid wdt:P576 ?dissolved . FILTER(isLiteral(?dissolved)) }
+              }
+              GROUP BY ?wikidata_qid
+              ORDER BY STR(?wikidata_qid)
+        record_selector:
+          type: RecordSelector
+          extractor:
+            $ref: "#/definitions/extractor"
+        paginator:
+          $ref: "#/definitions/paginator"
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          $schema: http://json-schema.org/draft-07/schema#
+          type: object
+          additionalProperties: true
+          properties:
+            wikidata_qid:
+              type: string
+            label_en:
+              type: ["null", string]
+            country_qids:
+              type: ["null", string]
+              description: Semicolon-separated country (P17) QIDs.
+            country_labels_en:
+              type: ["null", string]
+              description: Semicolon-separated English country labels.
+            websites:
+              type: ["null", string]
+              description: Space-separated official websites (P856).
+            enwiki_url:
+              type: ["null", string]
+            inception_date:
+              type: ["null", string]
+              description: Earliest inception (P571), ISO 8601 as returned by WDQS.
+            dissolved_date:
+              type: ["null", string]
+              description: Earliest dissolution (P576), ISO 8601 as returned by WDQS.
+
+    university_lifecycle_dates:
+      type: DeclarativeStream
+      name: university_lifecycle_dates
+      primary_key:
+        - statement_id
+      retriever:
+        type: SimpleRetriever
+        requester:
+          $ref: "#/definitions/requester"
+          request_parameters:
+            timeout: 60s
+            query: |
+              SELECT ?batch_max ?batch_size ?wikidata_qid ?statement_id ?event_type ?property_id ?event_date ?date_precision ?rank WHERE {
+                {
+                  SELECT (MAX(STR(?wikidata_qid)) AS ?batch_max) (COUNT(?wikidata_qid) AS ?batch_size) WHERE {
+                  {
+                    SELECT DISTINCT ?wikidata_qid WHERE {
+                      ?wikidata_qid wdt:P31/wdt:P279* wd:Q3918 .
+                      {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                    }
+                    ORDER BY STR(?wikidata_qid)
+                    LIMIT {{ config.get('page_size') or 2500 }}
+                  }
+                  }
+                }
+                UNION
+                {
+                  {
+                    SELECT DISTINCT ?wikidata_qid WHERE {
+                      ?wikidata_qid wdt:P31/wdt:P279* wd:Q3918 .
+                      {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                    }
+                    ORDER BY STR(?wikidata_qid)
+                    LIMIT {{ config.get('page_size') or 2500 }}
+                  }
+                  {
+                    ?wikidata_qid p:P571 ?statement_id . ?statement_id psv:P571 ?value_node .
+                    BIND("founded" AS ?event_type) BIND("P571" AS ?property_id)
+                  } UNION {
+                    ?wikidata_qid p:P576 ?statement_id . ?statement_id psv:P576 ?value_node .
+                    BIND("defunct" AS ?event_type) BIND("P576" AS ?property_id)
+                  }
+                  ?value_node wikibase:timeValue ?event_date ;
+                              wikibase:timePrecision ?date_precision .
+                  ?statement_id wikibase:rank ?rank .
+                  FILTER(?rank != wikibase:DeprecatedRank)
+                }
+              }
+        record_selector:
+          type: RecordSelector
+          extractor:
+            $ref: "#/definitions/extractor"
+          record_filter:
+            type: RecordFilter
+            condition: "{{ record.get('statement_id') is not none }}"
+        paginator:
+          $ref: "#/definitions/batch_summary_paginator"
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          $schema: http://json-schema.org/draft-07/schema#
+          type: object
+          additionalProperties: true
+          properties:
+            wikidata_qid:
+              type: string
+            statement_id:
+              type: string
+              description: Wikidata statement ID; the stream's primary key.
+            event_type:
+              type: string
+              description: founded (P571 inception) or defunct (P576 dissolved).
+            property_id:
+              type: string
+            event_date:
+              type: string
+              description: ISO 8601 as returned by WDQS. Read with date_precision.
+            date_precision:
+              type: string
+              description: Wikidata time precision. 9 = year, 10 = month, 11 = day (7 = century, 8 = decade).
+            rank:
+              type: string
+              description: PreferredRank or NormalRank (deprecated statements are excluded).
+
+    organization_websites:
+      type: DeclarativeStream
+      name: organization_websites
+      primary_key:
+        - airbyte_unique_id
+      retriever:
+        type: SimpleRetriever
+        requester:
+          $ref: "#/definitions/requester"
+          request_parameters:
+            timeout: 60s
+            query: |
+              SELECT DISTINCT ?batch_max ?batch_size ?wikidata_qid (STR(?site) AS ?website) WHERE {
+                {
+                  SELECT (MAX(STR(?wikidata_qid)) AS ?batch_max) (COUNT(?wikidata_qid) AS ?batch_size) WHERE {
+                    {
+                      SELECT DISTINCT ?wikidata_qid WHERE {
+                        ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                        FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                        {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                      }
+                      ORDER BY STR(?wikidata_qid)
+                      LIMIT {{ config.get('page_size') or 2500 }}
+                    }
+                  }
+                }
+                UNION
+                {
+                  {
+                    SELECT DISTINCT ?wikidata_qid WHERE {
+                      ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                      FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                      {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                    }
+                    ORDER BY STR(?wikidata_qid)
+                    LIMIT {{ config.get('page_size') or 2500 }}
+                  }
+                  ?wikidata_qid wdt:P856 ?site .
+                  FILTER(!STRSTARTS(STR(?site), "http://www.wikidata.org/.well-known/genid/"))
+                }
+              }
+        record_selector:
+          type: RecordSelector
+          extractor:
+            $ref: "#/definitions/extractor"
+          record_filter:
+            type: RecordFilter
+            condition: "{{ record.get('website') is not none }}"
+        paginator:
+          $ref: "#/definitions/batch_summary_paginator"
+        partition_router:
+          $ref: "#/definitions/type_router"
+      transformations:
+        - $ref: "#/definitions/add_direct_type"
+        - $ref: "#/definitions/unique_id_organization_websites"
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          $schema: http://json-schema.org/draft-07/schema#
+          type: object
+          additionalProperties: true
+          properties:
+            airbyte_unique_id:
+              type: string
+              description: "md5 of wikidata_qid | direct_type_qid | website; the stream's primary key."
+            wikidata_qid:
+              type: string
+            direct_type_qid:
+              type: string
+            website:
+              type: string
+
+    organization_names:
+      type: DeclarativeStream
+      name: organization_names
+      primary_key:
+        - airbyte_unique_id
+      retriever:
+        type: SimpleRetriever
+        requester:
+          $ref: "#/definitions/requester"
+          request_parameters:
+            timeout: 60s
+            query: |
+              SELECT DISTINCT ?batch_max ?batch_size ?wikidata_qid ?name_kind ?value (LANG(?value) AS ?language) WHERE {
+                {
+                  SELECT (MAX(STR(?wikidata_qid)) AS ?batch_max) (COUNT(?wikidata_qid) AS ?batch_size) WHERE {
+                    {
+                      SELECT DISTINCT ?wikidata_qid WHERE {
+                        ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                        FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                        {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                      }
+                      ORDER BY STR(?wikidata_qid)
+                      LIMIT {{ config.get('page_size') or 2500 }}
+                    }
+                  }
+                }
+                UNION
+                {
+                  {
+                    SELECT DISTINCT ?wikidata_qid WHERE {
+                      ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                      FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                      {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                    }
+                    ORDER BY STR(?wikidata_qid)
+                    LIMIT {{ config.get('page_size') or 2500 }}
+                  }
+                  {
+                    ?wikidata_qid rdfs:label ?value . BIND("label" AS ?name_kind)
+                    FILTER(LANG(?value) IN ({% for l in (config.get('languages') or ['en']) %}"{{ l }}"{% if not loop.last %}, {% endif %}{% endfor %}))
+                  } UNION {
+                    ?wikidata_qid skos:altLabel ?value . BIND("alias" AS ?name_kind)
+                    FILTER(LANG(?value) IN ({% for l in (config.get('languages') or ['en']) %}"{{ l }}"{% if not loop.last %}, {% endif %}{% endfor %}))
+                  } UNION {
+                    ?wikidata_qid wdt:P1705 ?value . BIND("P1705" AS ?name_kind)
+                  } UNION {
+                    ?wikidata_qid wdt:P1448 ?value . BIND("P1448" AS ?name_kind)
+                  } UNION {
+                    ?wikidata_qid wdt:P1813 ?value . BIND("P1813" AS ?name_kind)
+                  }
+                  FILTER(isLiteral(?value))
+                }
+              }
+        record_selector:
+          type: RecordSelector
+          extractor:
+            $ref: "#/definitions/extractor"
+          record_filter:
+            type: RecordFilter
+            condition: "{{ record.get('name_kind') is not none }}"
+        paginator:
+          $ref: "#/definitions/batch_summary_paginator"
+        partition_router:
+          $ref: "#/definitions/type_router"
+      transformations:
+        - $ref: "#/definitions/add_direct_type"
+        - $ref: "#/definitions/unique_id_organization_names"
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          $schema: http://json-schema.org/draft-07/schema#
+          type: object
+          additionalProperties: true
+          properties:
+            airbyte_unique_id:
+              type: string
+              description: "md5 of wikidata_qid | direct_type_qid | name_kind | language | value; the stream's primary key."
+            wikidata_qid:
+              type: string
+            direct_type_qid:
+              type: string
+            name_kind:
+              type: string
+              description: label, alias, P1705 (native), P1448 (official) or P1813 (short).
+            language:
+              type: ["null", string]
+            value:
+              type: string
+
+    organization_claims:
+      type: DeclarativeStream
+      name: organization_claims
+      primary_key:
+        - airbyte_unique_id
+      retriever:
+        type: SimpleRetriever
+        requester:
+          $ref: "#/definitions/requester"
+          request_parameters:
+            timeout: 60s
+            query: |
+              SELECT ?batch_max ?batch_size ?wikidata_qid ?statement_id ?value (DATATYPE(?value) AS ?value_datatype) ?rank WHERE {
+                {
+                  SELECT (MAX(STR(?wikidata_qid)) AS ?batch_max) (COUNT(?wikidata_qid) AS ?batch_size) WHERE {
+                    {
+                      SELECT DISTINCT ?wikidata_qid WHERE {
+                        ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                        FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                        {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                      }
+                      ORDER BY STR(?wikidata_qid)
+                      LIMIT {{ config.get('page_size') or 2500 }}
+                    }
+                  }
+                }
+                UNION
+                {
+                  {
+                    SELECT DISTINCT ?wikidata_qid WHERE {
+                      ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                      FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                      {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                    }
+                    ORDER BY STR(?wikidata_qid)
+                    LIMIT {{ config.get('page_size') or 2500 }}
+                  }
+                  ?wikidata_qid p:{{ stream_partition['property_id'] }} ?statement_id .
+                  ?statement_id ps:{{ stream_partition['property_id'] }} ?value ;
+                                wikibase:rank ?rank .
+                  FILTER(?rank != wikibase:DeprecatedRank)
+                  FILTER(!isBlank(?value) && !STRSTARTS(STR(?value), "http://www.wikidata.org/.well-known/genid/"))
+                }
+              }
+        record_selector:
+          type: RecordSelector
+          extractor:
+            $ref: "#/definitions/extractor"
+          record_filter:
+            type: RecordFilter
+            condition: "{{ record.get('statement_id') is not none }}"
+        paginator:
+          $ref: "#/definitions/batch_summary_paginator"
+        partition_router:
+          - $ref: "#/definitions/type_router"
+          - $ref: "#/definitions/claim_property_router"
+      transformations:
+        - $ref: "#/definitions/add_direct_type"
+        - $ref: "#/definitions/add_property_id"
+        - $ref: "#/definitions/unique_id_organization_claims"
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          $schema: http://json-schema.org/draft-07/schema#
+          type: object
+          additionalProperties: true
+          properties:
+            airbyte_unique_id:
+              type: string
+              description: "md5 of statement_id | direct_type_qid; the stream's primary key."
+            wikidata_qid:
+              type: string
+            direct_type_qid:
+              type: string
+            property_id:
+              type: string
+            statement_id:
+              type: string
+            value:
+              type: string
+              description: QID for item values, otherwise the literal value as text.
+            value_datatype:
+              type: ["null", string]
+              description: XSD datatype for literal values (e.g. dateTime); null for items and URLs.
+            rank:
+              type: string
+              description: PreferredRank or NormalRank (deprecated statements are excluded).
+
+    organization_quantities:
+      type: DeclarativeStream
+      name: organization_quantities
+      primary_key:
+        - airbyte_unique_id
+      retriever:
+        type: SimpleRetriever
+        requester:
+          $ref: "#/definitions/requester"
+          request_parameters:
+            timeout: 60s
+            query: |
+              SELECT ?batch_max ?batch_size ?wikidata_qid ?statement_id ?amount ?unit_qid (MIN(?pit) AS ?point_in_time) ?rank WHERE {
+                {
+                  SELECT (MAX(STR(?wikidata_qid)) AS ?batch_max) (COUNT(?wikidata_qid) AS ?batch_size) WHERE {
+                    {
+                      SELECT DISTINCT ?wikidata_qid WHERE {
+                        ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                        FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                        {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                      }
+                      ORDER BY STR(?wikidata_qid)
+                      LIMIT {{ config.get('page_size') or 2500 }}
+                    }
+                  }
+                }
+                UNION
+                {
+                  {
+                    SELECT DISTINCT ?wikidata_qid WHERE {
+                      ?wikidata_qid wdt:P31 wd:{{ stream_partition['organization_type'] }} .
+                      FILTER EXISTS { ?wikidata_qid wdt:P856 ?site }
+                      {% if next_page_token and next_page_token.get('next_page_token') %}FILTER(STR(?wikidata_qid) > "{{ next_page_token['next_page_token'] }}"){% endif %}
+                    }
+                    ORDER BY STR(?wikidata_qid)
+                    LIMIT {{ config.get('page_size') or 2500 }}
+                  }
+                  ?wikidata_qid p:{{ stream_partition['property_id'] }} ?statement_id .
+                  ?statement_id psv:{{ stream_partition['property_id'] }} ?value_node ;
+                                wikibase:rank ?rank .
+                  ?value_node wikibase:quantityAmount ?amount ;
+                              wikibase:quantityUnit ?unit_qid .
+                  OPTIONAL { ?statement_id pq:P585 ?pit . FILTER(isLiteral(?pit)) }
+                  FILTER(?rank != wikibase:DeprecatedRank)
+                }
+              }
+              GROUP BY ?batch_max ?batch_size ?wikidata_qid ?statement_id ?amount ?unit_qid ?rank
+        record_selector:
+          type: RecordSelector
+          extractor:
+            $ref: "#/definitions/extractor"
+          record_filter:
+            type: RecordFilter
+            condition: "{{ record.get('statement_id') is not none }}"
+        paginator:
+          $ref: "#/definitions/batch_summary_paginator"
+        partition_router:
+          - $ref: "#/definitions/type_router"
+          - $ref: "#/definitions/quantity_property_router"
+      transformations:
+        - $ref: "#/definitions/add_direct_type"
+        - $ref: "#/definitions/add_property_id"
+        - $ref: "#/definitions/unique_id_organization_quantities"
+      schema_loader:
+        type: InlineSchemaLoader
+        schema:
+          $schema: http://json-schema.org/draft-07/schema#
+          type: object
+          additionalProperties: true
+          properties:
+            airbyte_unique_id:
+              type: string
+              description: "md5 of statement_id | direct_type_qid; the stream's primary key."
+            wikidata_qid:
+              type: string
+            direct_type_qid:
+              type: string
+            property_id:
+              type: string
+            statement_id:
+              type: string
+            amount:
+              type: string
+              description: Decimal amount as text, to keep full precision.
+            unit_qid:
+              type: ["null", string]
+              description: Unit item, e.g. a currency QID for revenue; Q199 means "1" (no unit).
+            point_in_time:
+              type: ["null", string]
+              description: Earliest qualifier P585 (point in time), ISO 8601 as returned by WDQS.
+            rank:
+              type: string
+
+streams:
+  - $ref: "#/definitions/streams/universities"
+  - $ref: "#/definitions/streams/university_lifecycle_dates"
+  - $ref: "#/definitions/streams/organization_websites"
+  - $ref: "#/definitions/streams/organization_names"
+  - $ref: "#/definitions/streams/organization_claims"
+  - $ref: "#/definitions/streams/organization_quantities"
+
+spec:
+  type: Spec
+  connection_specification:
+    $schema: http://json-schema.org/draft-07/schema#
+    title: Wikidata Source Spec
+    type: object
+    additionalProperties: true
+    required:
+      - contact
+    properties:
+      contact:
+        type: string
+        title: Contact
+        description: >-
+          Email address or URL that Wikimedia can use to reach the operator. It
+          is sent in the User-Agent header, as required by the Wikimedia
+          User-Agent policy.
+        examples:
+          - business-data-integrations@example.com
+        order: 0
+      endpoint_url:
+        type: string
+        title: SPARQL endpoint URL
+        description: Wikidata Query Service SPARQL endpoint.
+        default: https://query-next.wikidata.org/sparql
+        pattern: ^https://\S+$
+        order: 1
+      organization_types:
+        type: array
+        title: Organization types
+        description: >-
+          Direct instance-of (P31) types read by the organization streams. Only
+          organizations with an official website (P856) are included.
+        items:
+          type: string
+          pattern: ^Q[1-9][0-9]*$
+        default:
+          - Q4830453
+          - Q783794
+          - Q43229
+          - Q3918
+          - Q327333
+          - Q16917
+          - Q163740
+        order: 2
+      claim_properties:
+        type: array
+        title: Claim properties
+        description: Properties read by the organization_claims stream.
+        items:
+          type: string
+          pattern: ^P[1-9][0-9]*$
+        default:
+          - P17
+          - P159
+          - P31
+          - P452
+          - P1454
+          - P414
+          - P571
+          - P749
+          - P355
+          - P127
+          - P1278
+          - P5531
+          - P946
+          - P249
+          - P2622
+          - P1320
+          - P4264
+          - P6782
+        order: 3
+      quantity_properties:
+        type: array
+        title: Quantity properties
+        description: Quantity properties read by the organization_quantities stream.
+        items:
+          type: string
+          pattern: ^P[1-9][0-9]*$
+        default:
+          - P2139
+          - P1128
+        order: 4
+      languages:
+        type: array
+        title: Label languages
+        description: Language codes for labels and aliases in the organization_names stream.
+        items:
+          type: string
+          pattern: ^[a-z]{2,3}(-[a-z0-9]+)*$
+        default:
+          - en
+        order: 5
+      page_size:
+        type: integer
+        title: Page size
+        description: >-
+          Entities fetched per SPARQL request. Each request returns all facts
+          for this many entities, so rows per page can be higher.
+        default: 2500
+        minimum: 1
+        maximum: 20000
+        order: 6
+      num_workers:
+        type: integer
+        title: Concurrent requests
+        description: >-
+          Maximum number of SPARQL queries run at the same time. Higher values
+          make WDQS answer each query more slowly and can push heavy queries
+          past its 60-second limit.
+        default: 2
+        minimum: 1
+        maximum: 4
+        order: 7

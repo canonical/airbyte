@@ -1,0 +1,69 @@
+{
+ "head": {
+  "vars": [
+   "batch_max",
+   "batch_size",
+   "wikidata_qid",
+   "statement_id",
+   "value",
+   "value_datatype",
+   "rank"
+  ]
+ },
+ "results": {
+  "bindings": [
+   {
+    "batch_size": {
+     "type": "literal",
+     "value": "2",
+     "datatype": "http://www.w3.org/2001/XMLSchema#int"
+    },
+    "batch_max": {
+     "type": "literal",
+     "value": "http://www.wikidata.org/entity/Q11"
+    }
+   },
+   {
+    "wikidata_qid": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q10"
+    },
+    "statement_id": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/statement/Q10-AAAA"
+    },
+    "value": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q30"
+    },
+    "rank": {
+     "type": "uri",
+     "value": "http://wikiba.se/ontology#NormalRank"
+    }
+   },
+   {
+    "wikidata_qid": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/Q10"
+    },
+    "statement_id": {
+     "type": "uri",
+     "value": "http://www.wikidata.org/entity/statement/Q10-BBBB"
+    },
+    "value": {
+     "type": "literal",
+     "value": "2001-01-01T00:00:00Z",
+     "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+    },
+    "value_datatype": {
+     "type": "uri",
+     "value": "http://www.w3.org/2001/XMLSchema#dateTime"
+    },
+    "rank": {
+     "type": "uri",
+     "value": "http://wikiba.se/ontology#PreferredRank"
+    }
+   }
+  ]
+ }
+}

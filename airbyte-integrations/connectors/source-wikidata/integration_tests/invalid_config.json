@@ -1,0 +1,5 @@
+{
+  "contact": "<your-team-email>@example.com",
+  "endpoint_url": "https://query-next.wikidata.org/this-endpoint-does-not-exist",
+  "page_size": 10
+}
